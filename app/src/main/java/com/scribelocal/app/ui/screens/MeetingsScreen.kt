@@ -201,7 +201,7 @@ fun MeetingsScreen(
                     Column {
                         Text("ScribeLocal", fontWeight = FontWeight.Bold)
                         Text(
-                            "100% Offline Meeting Notes",
+                            "v${com.scribelocal.app.BuildConfig.VERSION_NAME} • 100% Offline Meeting Notes",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

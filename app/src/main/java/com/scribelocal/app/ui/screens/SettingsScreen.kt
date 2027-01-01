@@ -1,6 +1,7 @@
 package com.scribelocal.app.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,11 +54,21 @@ fun SettingsScreen() {
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = AppSettings())
     val activeModel = ModelCatalog.findById(settings.activeAsrModelId)
     var showLicensesDialog by remember { mutableStateOf(false) }
+    var showChangelogDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Settings", fontWeight = FontWeight.Bold) }
+                title = {
+                    Column {
+                        Text("Settings", fontWeight = FontWeight.Bold)
+                        Text(
+                            "ScribeLocal v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             )
         }
     ) { innerPadding ->
@@ -287,24 +298,68 @@ fun SettingsScreen() {
                 Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "About & Open-Source Licenses",
+                            "About ScribeLocal",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "ScribeLocal v${BuildConfig.VERSION_NAME} • 100% On-Device. Zero telemetry. Audio and transcripts never leave your phone.",
+                            "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • 100% On-Device. Zero telemetry. Audio and transcripts never leave your phone.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { showLicensesDialog = true }) {
-                            Text("View Model & Library Attributions")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { showChangelogDialog = true }) {
+                                Text("What's New / Changelog")
+                            }
+                            TextButton(onClick = { showLicensesDialog = true }) {
+                                Text("Licenses")
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showChangelogDialog) {
+        AlertDialog(
+            onDismissRequest = { showChangelogDialog = false },
+            title = { Text("Changelog (v${BuildConfig.VERSION_NAME})") },
+            text = {
+                androidx.compose.foundation.layout.Box(
+                    modifier = Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                ) {
+                    Text(
+                        """
+                        v1.2.1
+                        • Visible app version in Meetings and Settings top bars.
+                        • Added in-app What's New / Changelog viewer in Settings.
+
+                        v1.2.0
+                        • Import any audio file (WAV, M4A, MP3, OGG, AAC, FLAC) from your phone for offline transcription & diarization.
+                        • Feature-flagged "Advanced Stats & Multi-Model Compare" in Settings: keep multiple model transcripts per meeting and view stage timings, RTF speed, silence %, speaker share, detected languages/scripts, and estimated quality.
+
+                        v1.1.1
+                        • In-app live on-screen transcripts during recording with live 3D-Speaker voice tracking & fullscreen expand view.
+                        • Fixed post-meeting transcription status race condition, Parakeet TDT 128-dim mel config, and Silero VAD quiet-room fallback.
+
+                        v1.0.1
+                        • Switched to direct Hugging Face INT8 ONNX downloads (zero archive extraction, smaller downloads).
+                        • Added 8 MB multi-part chunked downloads with Pause, Resume, and auto-retry.
+
+                        v1.0.0
+                        • Initial release: background foreground-service meeting recording, runtime model manager (Parakeet, Whisper, Moonshine for English, Hindi, Telugu, Sanskrit), Silero VAD, and Pyannote + 3D-Speaker diarization.
+                        """.trimIndent(),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showChangelogDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     if (showLicensesDialog) {
@@ -321,7 +376,7 @@ fun SettingsScreen() {
                     • Silero VAD — MIT License
                     • Pyannote Segmentation 3.0 — MIT License
                     • 3D-Speaker ERes2Net — Apache License 2.0
-                    • Apache Commons Compress & OkHttp — Apache License 2.0
+                    • OkHttp — Apache License 2.0
                     """.trimIndent(),
                     style = MaterialTheme.typography.bodySmall
                 )
