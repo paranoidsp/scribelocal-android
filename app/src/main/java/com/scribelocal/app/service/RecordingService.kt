@@ -72,6 +72,8 @@ class RecordingService : Service() {
 
     private var currentMeetingId: String? = null
     private var currentAudioPath: String? = null
+    private var currentLiveModelId: String? = null
+    private var currentLiveModelName: String? = null
     private var createdAtMs: Long = 0L
     private var recordedBytes: Long = 0L
 
@@ -135,6 +137,8 @@ class RecordingService : Service() {
 
         currentMeetingId = meetingId
         currentAudioPath = audioPath
+        currentLiveModelId = null
+        currentLiveModelName = null
         createdAtMs = now
         recordedBytes = 0L
         isPaused.set(false)
@@ -289,8 +293,12 @@ class RecordingService : Service() {
             return@launch
         }
 
-        val spec = ModelCatalog.findById(settings.activeAsrModelId)
-        if (spec == null || !app.modelManager.isInstalled(spec.id)) {
+        val spec = selectLiveAsrModel(
+            activeModelId = settings.activeAsrModelId,
+            language = settings.transcriptionLanguage,
+            isInstalled = { app.modelManager.isInstalled(it) }
+        )
+        if (spec == null) {
             RecordingStateHolder.transform {
                 it.copy(liveStatus = "Download a model in Models tab for live transcript")
             }
@@ -298,8 +306,13 @@ class RecordingService : Service() {
             return@launch
         }
 
+        currentLiveModelId = spec.id
+        currentLiveModelName = spec.name
         val effectiveLang = if (spec.supportsLanguageSelection) settings.transcriptionLanguage else "en"
-        RecordingStateHolder.transform { it.copy(liveStatus = "Loading ${spec.name}…") }
+        val isFastPreview = spec.id != settings.activeAsrModelId
+        RecordingStateHolder.transform {
+            it.copy(liveStatus = "Loading ${spec.name}${if (isFastPreview) " (fast live)" else ""}…")
+        }
 
         var recognizer: OfflineRecognizer? = null
         var vad: Vad? = null
@@ -308,21 +321,22 @@ class RecordingService : Service() {
 
         try {
             val engine = LocalTranscriptionEngine(applicationContext, app.modelManager)
+            // Cap live-pass threads to 2 for lower battery & thermal impact during 1-2h meetings
             recognizer = engine.buildOfflineRecognizer(
                 spec = spec,
                 languageCode = effectiveLang,
-                numThreads = settings.numThreads.coerceIn(1, 4)
+                numThreads = settings.numThreads.coerceIn(1, 2)
             )
 
             val vadPath = app.modelManager.resolveVadModelPath()
             if (vadPath != null) {
                 val silero = SileroVadModelConfig(
                     model = vadPath,
-                    threshold = 0.30f,
-                    minSilenceDuration = 0.45f,
+                    threshold = 0.25f,
+                    minSilenceDuration = 0.35f,
                     minSpeechDuration = 0.20f,
                     windowSize = 512,
-                    maxSpeechDuration = 10.0f
+                    maxSpeechDuration = 6.0f
                 )
                 val vadCfg = VadModelConfig(
                     sileroVadModelConfig = silero,
@@ -380,9 +394,11 @@ class RecordingService : Service() {
             } else {
                 runFixedWindowLiveLoop(channel, recognizer, identifySpeaker)
             }
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             RecordingStateHolder.transform {
-                it.copy(liveStatus = "Live transcript paused: ${e.message ?: "error"}")
+                it.copy(liveStatus = "Live transcript paused: ${e.message ?: e::class.simpleName}")
             }
         } finally {
             runCatching { spkManager?.release() }
@@ -442,6 +458,13 @@ class RecordingService : Service() {
         val residual = FloatArray(windowSize)
         var residualLen = 0
 
+        // Rolling partial buffer: emits in-progress captions every ~2.5s of continuous speech
+        val partialIntervalSamples = (2.5f * WavFileHelper.SAMPLE_RATE).toInt()
+        val maxPartialSamples = 8 * WavFileHelper.SAMPLE_RATE
+        val partialBuf = FloatArray(maxPartialSamples)
+        var partialLen = 0
+        var samplesSinceLastPartial = 0
+
         for (chunk in channel) {
             var offset = 0
             while (offset < chunk.size) {
@@ -453,7 +476,33 @@ class RecordingService : Service() {
                 if (residualLen == windowSize) {
                     vad.acceptWaveform(residual)
                     residualLen = 0
-                    drainVadSegments(vad, recognizer, identifySpeaker)
+
+                    val committed = drainVadSegments(vad, recognizer, identifySpeaker)
+                    if (committed > 0) {
+                        partialLen = 0
+                        samplesSinceLastPartial = 0
+                    } else if (vad.isSpeechDetected()) {
+                        if (partialLen + windowSize <= maxPartialSamples) {
+                            System.arraycopy(residual, 0, partialBuf, partialLen, windowSize)
+                            partialLen += windowSize
+                        } else {
+                            val shift = windowSize
+                            System.arraycopy(partialBuf, shift, partialBuf, 0, maxPartialSamples - shift)
+                            System.arraycopy(residual, 0, partialBuf, maxPartialSamples - shift, shift)
+                            partialLen = maxPartialSamples
+                        }
+                        samplesSinceLastPartial += windowSize
+                        if (samplesSinceLastPartial >= partialIntervalSamples && partialLen >= WavFileHelper.SAMPLE_RATE) {
+                            samplesSinceLastPartial = 0
+                            decodePartialPreview(recognizer, partialBuf.copyOf(partialLen))
+                        }
+                    } else if (partialLen > 0) {
+                        partialLen = 0
+                        samplesSinceLastPartial = 0
+                        RecordingStateHolder.transform {
+                            if (it.livePartialText.isNotEmpty()) it.copy(livePartialText = "") else it
+                        }
+                    }
                 }
             }
         }
@@ -463,20 +512,40 @@ class RecordingService : Service() {
         }
         vad.flush()
         drainVadSegments(vad, recognizer, identifySpeaker)
+        RecordingStateHolder.transform {
+            if (it.livePartialText.isNotEmpty()) it.copy(livePartialText = "") else it
+        }
+    }
+
+    private fun decodePartialPreview(recognizer: OfflineRecognizer, samples: FloatArray) {
+        val stream = recognizer.createStream()
+        try {
+            stream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
+            recognizer.decode(stream)
+            val text = recognizer.getResult(stream).text.trim()
+            if (text.isNotEmpty()) {
+                RecordingStateHolder.transform { it.copy(livePartialText = text) }
+            }
+        } finally {
+            stream.release()
+        }
     }
 
     private fun drainVadSegments(
         vad: Vad,
         recognizer: OfflineRecognizer,
         identifySpeaker: (FloatArray) -> Int
-    ) {
+    ): Int {
+        var count = 0
         while (!vad.empty()) {
             val seg = vad.front()
             vad.pop()
             val startMs = (seg.start * 1000L) / WavFileHelper.SAMPLE_RATE
             val endMs = ((seg.start + seg.samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
             decodeAndPublish(recognizer, seg.samples, startMs, endMs, identifySpeaker)
+            count++
         }
+        return count
     }
 
     private suspend fun runFixedWindowLiveLoop(
@@ -502,7 +571,7 @@ class RecordingService : Service() {
                     val startMs = (totalSamplesSeen * 1000L) / WavFileHelper.SAMPLE_RATE
                     val endMs = ((totalSamplesSeen + accLen) * 1000L) / WavFileHelper.SAMPLE_RATE
                     totalSamplesSeen += accLen
-                    if (computeRmsAmplitude(acc) > 0.02f) {
+                    if (computeRmsAmplitude(acc) > 0.008f) {
                         decodeAndPublish(recognizer, acc.copyOf(), startMs, endMs, identifySpeaker)
                     }
                     accLen = 0
@@ -514,7 +583,7 @@ class RecordingService : Service() {
             val tail = acc.copyOf(accLen)
             val startMs = (totalSamplesSeen * 1000L) / WavFileHelper.SAMPLE_RATE
             val endMs = ((totalSamplesSeen + accLen) * 1000L) / WavFileHelper.SAMPLE_RATE
-            if (computeRmsAmplitude(tail) > 0.02f) {
+            if (computeRmsAmplitude(tail) > 0.008f) {
                 decodeAndPublish(recognizer, tail, startMs, endMs, identifySpeaker)
             }
         }
@@ -542,7 +611,7 @@ class RecordingService : Service() {
                     speakerIndex = speakerIdx
                 )
                 RecordingStateHolder.transform { state ->
-                    state.copy(liveLines = state.liveLines + line)
+                    state.copy(liveLines = state.liveLines + line, livePartialText = "")
                 }
             }
         } finally {
@@ -573,7 +642,7 @@ class RecordingService : Service() {
                 val activeModelReady = app.modelManager.isInstalled(settings.activeAsrModelId)
 
                 if (existing != null) {
-                    app.database.meetingDao().upsertMeeting(
+                    app.database.meetingDao().updateMeeting(
                         existing.copy(
                             durationMs = durationMs,
                             status = MeetingStatus.RECORDED
@@ -603,8 +672,8 @@ class RecordingService : Service() {
                         runId = liveRunId,
                         meetingId = meetingId,
                         createdAtMs = System.currentTimeMillis(),
-                        modelId = activeSpec?.id ?: settings.activeAsrModelId,
-                        modelName = "${activeSpec?.name ?: settings.activeAsrModelId} (Live)",
+                        modelId = currentLiveModelId ?: activeSpec?.id ?: settings.activeAsrModelId,
+                        modelName = "${currentLiveModelName ?: activeSpec?.name ?: settings.activeAsrModelId} (Live)",
                         languageRequested = settings.transcriptionLanguage,
                         isLivePass = true,
                         audioDurationMs = durationMs,
@@ -627,11 +696,14 @@ class RecordingService : Service() {
                     )
                 }
 
-                // Run full post-meeting polish pass (Pyannote + 3D-Speaker global clustering) when enabled
+                // Run full post-meeting polish pass (diarization + higher-accuracy model) in background
+                val usedFastLivePreview = currentLiveModelId != null && currentLiveModelId != settings.activeAsrModelId
                 val shouldRunPostPass = settings.autoTranscribeAfterRecording &&
                     activeModelReady &&
                     durationMs >= 1000L &&
-                    ((settings.enableDiarization && app.modelManager.isDiarizationReady()) || capturedLines.isEmpty())
+                    ((settings.enableDiarization && app.modelManager.isDiarizationReady()) ||
+                        usedFastLivePreview ||
+                        capturedLines.isEmpty())
 
                 if (shouldRunPostPass) {
                     TranscriptionService.start(applicationContext, meetingId)
@@ -770,6 +842,38 @@ class RecordingService : Service() {
 
         fun stop(context: Context) {
             context.startService(Intent(context, RecordingService::class.java).apply { action = ACTION_STOP })
+        }
+
+        /**
+         * Selects the fastest installed model suitable for low-latency, battery-friendly live captions
+         * while recording. When a lightweight preview model (Moonshine Base EN or Whisper Base) is
+         * installed alongside a heavier active model (Parakeet 0.6B or Whisper Large-v3 Turbo),
+         * live captions use the fast model and the heavier model runs as a background polish pass.
+         */
+        internal fun selectLiveAsrModel(
+            activeModelId: String,
+            language: String,
+            isInstalled: (String) -> Boolean
+        ): com.scribelocal.app.data.models.ModelSpec? {
+            val activeSpec = ModelCatalog.findById(activeModelId)
+            val isEnglish = language == "en" || (activeSpec != null && !activeSpec.supportsLanguageSelection)
+            val isHeavyActive = activeModelId in setOf(
+                "parakeet-tdt-0.6b-v2-int8",
+                "parakeet-tdt-0.6b-v3-int8",
+                "whisper-large-v3-turbo",
+                "whisper-small"
+            )
+
+            if (isHeavyActive) {
+                if (isEnglish && isInstalled("moonshine-base-en-int8")) {
+                    return ModelCatalog.findById("moonshine-base-en-int8")
+                }
+                if (isInstalled("whisper-base")) {
+                    return ModelCatalog.findById("whisper-base")
+                }
+            }
+
+            return if (activeSpec != null && isInstalled(activeSpec.id)) activeSpec else null
         }
 
         fun formatDuration(ms: Long): String {

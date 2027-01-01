@@ -481,7 +481,7 @@ private fun ActiveRecordingCard(
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
 
-                    if (state.liveLines.isEmpty()) {
+                    if (state.liveLines.isEmpty() && state.livePartialText.isBlank()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -490,7 +490,7 @@ private fun ActiveRecordingCard(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                "Speak naturally — live captions appear here after each phrase.",
+                                "Speak naturally — live captions appear here as you talk.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -526,6 +526,16 @@ private fun ActiveRecordingCard(
                                         text = line.text,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                            if (state.livePartialText.isNotBlank()) {
+                                item(key = "live_partial") {
+                                    Text(
+                                        text = "${state.livePartialText}…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }

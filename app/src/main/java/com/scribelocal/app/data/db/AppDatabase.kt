@@ -24,7 +24,7 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var instance: AppDatabase? = null
 
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
+        internal val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE meetings ADD COLUMN activeRunId TEXT")
                 db.execSQL("ALTER TABLE transcript_segments ADD COLUMN runId TEXT NOT NULL DEFAULT 'legacy'")

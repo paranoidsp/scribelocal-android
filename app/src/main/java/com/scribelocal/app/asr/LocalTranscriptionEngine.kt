@@ -34,10 +34,11 @@ data class TranscriptionOutput(
     val segments: List<TranscriptSegmentEntity>
 )
 
-private data class RawSpeechChunk(
+internal data class RawSpeechChunk(
     val startMs: Long,
     val endMs: Long,
-    val samples: FloatArray
+    val samples: FloatArray,
+    val speakerHint: Int = -1
 )
 
 internal data class DiarizationTurn(
@@ -47,11 +48,20 @@ internal data class DiarizationTurn(
     val confidence: Float = 0f
 )
 
+internal data class SpeechWindow(
+    val startMs: Long,
+    val endMs: Long,
+    val speakerHint: Int = -1
+)
+
 internal data class RawTranscriptPiece(
     val startMs: Long,
     val endMs: Long,
-    val text: String
+    val text: String,
+    val speakerHint: Int = -1
 )
+
+class TranscriptionYieldedException : Exception("Paused for active live recording")
 
 class LocalTranscriptionEngine(
     private val context: android.content.Context,
@@ -64,6 +74,7 @@ class LocalTranscriptionEngine(
         settings: AppSettings,
         overrideModelId: String? = null,
         overrideLanguage: String? = null,
+        shouldYield: () -> Boolean = { false },
         onProgress: suspend (percent: Int, stage: String) -> Unit
     ): TranscriptionOutput {
         if (!WavFileHelper.existsAndNonEmpty(context, audioPath)) {
@@ -87,12 +98,34 @@ class LocalTranscriptionEngine(
             modelSpec.languages.firstOrNull() ?: "English"
         }
 
-        onProgress(5, "Detecting speech segments…")
+        if (shouldYield()) throw TranscriptionYieldedException()
+
+        var diarizationMs = 0L
+        val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
+            onProgress(5, "Separating speakers (diarization)…")
+            val diarStart = System.currentTimeMillis()
+            val turns = runSpeakerDiarization(audioPath, settings, shouldYield) { pct, stage ->
+                kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
+            }
+            diarizationMs = System.currentTimeMillis() - diarStart
+            turns
+        } else {
+            emptyList()
+        }
+
+        if (shouldYield()) throw TranscriptionYieldedException()
+
         val vadStart = System.currentTimeMillis()
-        val speechChunks = extractSpeechChunks(audioPath, settings.numThreads)
+        val speechWindows: List<SpeechWindow> = if (diarizationTurns.isNotEmpty()) {
+            onProgress(35, "Preparing speaker turns…")
+            buildTurnWindows(diarizationTurns, audioDurationMs)
+        } else {
+            onProgress(10, "Detecting speech segments…")
+            extractSpeechWindows(audioPath, settings.numThreads, audioDurationMs)
+        }
         val vadMs = System.currentTimeMillis() - vadStart
 
-        if (speechChunks.isEmpty()) {
+        if (speechWindows.isEmpty()) {
             val totalMs = System.currentTimeMillis() - totalStartMs
             val emptyRun = TranscriptRunEntity(
                 runId = runId,
@@ -103,6 +136,7 @@ class LocalTranscriptionEngine(
                 languageRequested = effectiveLanguage,
                 isLivePass = false,
                 vadMs = vadMs,
+                diarizationMs = diarizationMs,
                 totalProcessingMs = totalMs,
                 audioDurationMs = audioDurationMs,
                 silencePercent = 100f
@@ -110,7 +144,9 @@ class LocalTranscriptionEngine(
             return TranscriptionOutput(run = emptyRun, segments = emptyList())
         }
 
-        onProgress(15, "Loading ${modelSpec.name}…")
+        if (shouldYield()) throw TranscriptionYieldedException()
+
+        onProgress(38, "Loading ${modelSpec.name}…")
         val loadStart = System.currentTimeMillis()
         val recognizer = buildOfflineRecognizer(modelSpec, effectiveLanguage, settings.numThreads)
         val modelLoadMs = System.currentTimeMillis() - loadStart
@@ -120,14 +156,24 @@ class LocalTranscriptionEngine(
         val decodeStart = System.currentTimeMillis()
 
         try {
-            val total = speechChunks.size
-            for ((index, chunk) in speechChunks.withIndex()) {
-                val pct = 15 + ((index.toFloat() / total) * 55f).toInt()
+            val total = speechWindows.size
+            for ((index, win) in speechWindows.withIndex()) {
+                if (shouldYield()) throw TranscriptionYieldedException()
+
+                val pct = 40 + ((index.toFloat() / total) * 52f).toInt()
                 onProgress(pct, "Transcribing speech (${index + 1}/$total)…")
+
+                // Stream-read each window on demand to keep peak audio RAM < 2 MB even on 2-3h meetings
+                val startSample = (win.startMs * WavFileHelper.SAMPLE_RATE) / 1000L
+                val endSample = (win.endMs * WavFileHelper.SAMPLE_RATE) / 1000L
+                val numSamples = (endSample - startSample).toInt()
+                if (numSamples <= 0) continue
+                val samples = WavFileHelper.readFloatWindow(context, audioPath, startSample, numSamples)
+                if (samples.isEmpty()) continue
 
                 val stream = recognizer.createStream()
                 try {
-                    stream.acceptWaveform(chunk.samples, WavFileHelper.SAMPLE_RATE)
+                    stream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
                     recognizer.decode(stream)
                     val result = recognizer.getResult(stream)
                     val text = result.text.trim()
@@ -135,7 +181,7 @@ class LocalTranscriptionEngine(
                         detectedLangs.add(result.lang)
                     }
                     if (text.isNotEmpty()) {
-                        rawPieces.add(RawTranscriptPiece(chunk.startMs, chunk.endMs, text))
+                        rawPieces.add(RawTranscriptPiece(win.startMs, win.endMs, text, win.speakerHint))
                     }
                 } finally {
                     stream.release()
@@ -145,19 +191,6 @@ class LocalTranscriptionEngine(
             recognizer.release()
         }
         val asrDecodeMs = System.currentTimeMillis() - decodeStart
-
-        var diarizationMs = 0L
-        val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
-            onProgress(72, "Separating speakers (diarization)…")
-            val diarStart = System.currentTimeMillis()
-            val turns = runSpeakerDiarization(audioPath, settings) { pct, stage ->
-                kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
-            }
-            diarizationMs = System.currentTimeMillis() - diarStart
-            turns
-        } else {
-            emptyList()
-        }
 
         onProgress(95, "Aligning speakers & computing stats…")
         val aligned = alignAndMerge(meetingId, runId, rawPieces, diarizationTurns)
@@ -199,39 +232,40 @@ class LocalTranscriptionEngine(
         return TranscriptionOutput(run = runEntity, segments = aligned)
     }
 
-    private fun extractSpeechChunks(audioPath: String, numThreads: Int): List<RawSpeechChunk> {
+    private fun extractSpeechWindows(
+        audioPath: String,
+        numThreads: Int,
+        audioDurationMs: Long
+    ): List<SpeechWindow> {
         val vadPath = modelManager.resolveVadModelPath()
         if (vadPath != null) {
-            val vadChunks = runCatching {
-                extractSpeechChunksWithSileroVad(audioPath, vadPath, numThreads)
+            val vadWindows = runCatching {
+                extractSpeechWindowsWithSileroVad(audioPath, vadPath, numThreads)
             }.getOrDefault(emptyList())
-            if (vadChunks.isNotEmpty()) return vadChunks
-        }
-        return extractFixedWindowChunks(audioPath)
-    }
-
-    private fun extractFixedWindowChunks(audioPath: String): List<RawSpeechChunk> {
-        val totalSamples = WavFileHelper.getTotalSamples(context, audioPath)
-        val sliceSamples = 20 * WavFileHelper.SAMPLE_RATE
-        val chunks = mutableListOf<RawSpeechChunk>()
-        var offset = 0L
-        while (offset < totalSamples) {
-            val samples = WavFileHelper.readFloatWindow(context, audioPath, offset, sliceSamples)
-            if (samples.isNotEmpty()) {
-                val startMs = (offset * 1000L) / WavFileHelper.SAMPLE_RATE
-                val endMs = ((offset + samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
-                chunks.add(RawSpeechChunk(startMs, endMs, samples))
+            if (vadWindows.isNotEmpty()) {
+                return vadWindows.flatMap { splitLongWindow(it) }
             }
-            offset += sliceSamples
         }
-        return chunks
+        return extractFixedWindows(audioDurationMs)
     }
 
-    private fun extractSpeechChunksWithSileroVad(
+    private fun extractFixedWindows(audioDurationMs: Long, windowMs: Long = 20_000L): List<SpeechWindow> {
+        if (audioDurationMs <= 0L) return emptyList()
+        val windows = mutableListOf<SpeechWindow>()
+        var cursor = 0L
+        while (cursor < audioDurationMs) {
+            val end = min(cursor + windowMs, audioDurationMs)
+            windows.add(SpeechWindow(cursor, end))
+            cursor = end
+        }
+        return windows
+    }
+
+    private fun extractSpeechWindowsWithSileroVad(
         audioPath: String,
         vadModelPath: String,
         numThreads: Int
-    ): List<RawSpeechChunk> {
+    ): List<SpeechWindow> {
         val sileroConfig = SileroVadModelConfig(
             model = vadModelPath,
             threshold = 0.30f,
@@ -248,7 +282,7 @@ class LocalTranscriptionEngine(
             debug = false
         )
         val vad = Vad(null, vadConfig)
-        val chunks = mutableListOf<RawSpeechChunk>()
+        val windows = mutableListOf<SpeechWindow>()
         try {
             val windowSize = 512
             WavFileHelper.streamFloatChunks(context, audioPath, windowSize) { buf, validLen ->
@@ -259,7 +293,7 @@ class LocalTranscriptionEngine(
                     vad.pop()
                     val startMs = (seg.start * 1000L) / WavFileHelper.SAMPLE_RATE
                     val endMs = ((seg.start + seg.samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
-                    chunks.add(RawSpeechChunk(startMs, endMs, seg.samples))
+                    if (endMs > startMs) windows.add(SpeechWindow(startMs, endMs))
                 }
             }
             vad.flush()
@@ -268,12 +302,12 @@ class LocalTranscriptionEngine(
                 vad.pop()
                 val startMs = (seg.start * 1000L) / WavFileHelper.SAMPLE_RATE
                 val endMs = ((seg.start + seg.samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
-                chunks.add(RawSpeechChunk(startMs, endMs, seg.samples))
+                if (endMs > startMs) windows.add(SpeechWindow(startMs, endMs))
             }
         } finally {
             vad.release()
         }
-        return chunks
+        return windows
     }
 
     internal fun buildOfflineRecognizer(
@@ -339,6 +373,7 @@ class LocalTranscriptionEngine(
     private fun runSpeakerDiarization(
         audioPath: String,
         settings: AppSettings,
+        shouldYield: () -> Boolean,
         onProgress: (percent: Int, stage: String) -> Unit
     ): List<DiarizationTurn> {
         val segPath = modelManager.resolveDiarizationSegmentationPath() ?: return emptyList()
@@ -372,9 +407,11 @@ class LocalTranscriptionEngine(
         val turns = mutableListOf<DiarizationTurn>()
         try {
             val totalSamples = WavFileHelper.getTotalSamples(context, audioPath)
-            val maxWindowSamples = 35L * 60L * WavFileHelper.SAMPLE_RATE
+            // 20-minute windows keep peak diarization RAM safe (~76 MB PCM) on 1-3h meetings
+            val maxWindowSamples = 20L * 60L * WavFileHelper.SAMPLE_RATE
             var offset = 0L
             while (offset < totalSamples) {
+                if (shouldYield()) throw TranscriptionYieldedException()
                 val windowLen = minOf(maxWindowSamples, totalSamples - offset).toInt()
                 val windowSamples = WavFileHelper.readFloatWindow(context, audioPath, offset, windowLen)
                 val offsetMs = (offset * 1000L) / WavFileHelper.SAMPLE_RATE
@@ -384,13 +421,14 @@ class LocalTranscriptionEngine(
                     callback = { processedChunks, totalChunks, _ ->
                         if (totalChunks > 0) {
                             val sub = processedChunks.toFloat() / totalChunks.toFloat()
-                            val pct = 72 + (sub * 22f).toInt().coerceIn(0, 22)
+                            val pct = 5 + (sub * 28f).toInt().coerceIn(0, 28)
                             onProgress(pct, "Separating speakers (${(sub * 100).toInt()}%)…")
                         }
-                        0
+                        if (shouldYield()) 1 else 0
                     },
                     arg = 0L
                 )
+                if (shouldYield()) throw TranscriptionYieldedException()
 
                 for (seg in segments) {
                     turns.add(
@@ -411,6 +449,103 @@ class LocalTranscriptionEngine(
     }
 
     companion object {
+        internal fun buildTurnWindows(
+            turns: List<DiarizationTurn>,
+            audioDurationMs: Long,
+            maxWindowMs: Long = 24_000L,
+            mergeGapMs: Long = 800L,
+            padMs: Long = 150L
+        ): List<SpeechWindow> {
+            if (turns.isEmpty()) return emptyList()
+            val sorted = turns.sortedBy { it.startMs }
+            val merged = mutableListOf<SpeechWindow>()
+            for (t in sorted) {
+                if (t.endMs <= t.startMs) continue
+                val prev = merged.lastOrNull()
+                if (prev != null &&
+                    prev.speakerHint == t.speaker &&
+                    (t.startMs - prev.endMs) <= mergeGapMs &&
+                    (max(prev.endMs, t.endMs) - prev.startMs) <= maxWindowMs
+                ) {
+                    merged[merged.lastIndex] = prev.copy(endMs = max(prev.endMs, t.endMs))
+                } else {
+                    merged.add(SpeechWindow(t.startMs, t.endMs, t.speaker))
+                }
+            }
+
+            // Trim overlapping tails between different speakers so shared phrases aren't duplicated
+            val trimmed = mutableListOf<SpeechWindow>()
+            for (win in merged) {
+                val prev = trimmed.lastOrNull()
+                if (prev != null && prev.speakerHint != win.speakerHint && win.startMs < prev.endMs) {
+                    val clippedPrevEnd = max(prev.startMs + 250L, win.startMs)
+                    if (clippedPrevEnd < prev.endMs) {
+                        trimmed[trimmed.lastIndex] = prev.copy(endMs = clippedPrevEnd)
+                    }
+                    if (win.endMs > clippedPrevEnd + 200L) {
+                        trimmed.add(win.copy(startMs = max(win.startMs, clippedPrevEnd)))
+                    }
+                } else {
+                    trimmed.add(win)
+                }
+            }
+
+            val result = mutableListOf<SpeechWindow>()
+            for (win in trimmed) {
+                val paddedStart = (win.startMs - padMs).coerceAtLeast(0L)
+                val paddedEnd = if (audioDurationMs > 0L) {
+                    (win.endMs + padMs).coerceAtMost(audioDurationMs)
+                } else {
+                    win.endMs + padMs
+                }
+                var cursor = paddedStart
+                while (cursor < paddedEnd) {
+                    val sliceEnd = min(cursor + maxWindowMs, paddedEnd)
+                    if (sliceEnd > cursor) {
+                        result.add(SpeechWindow(cursor, sliceEnd, win.speakerHint))
+                    }
+                    cursor = sliceEnd
+                }
+            }
+            return result
+        }
+
+        internal fun splitLongWindow(
+            win: SpeechWindow,
+            maxDurationMs: Long = 25_000L
+        ): List<SpeechWindow> {
+            if (win.endMs - win.startMs <= maxDurationMs) return listOf(win)
+            val parts = mutableListOf<SpeechWindow>()
+            var cursor = win.startMs
+            while (cursor < win.endMs) {
+                val end = min(cursor + maxDurationMs, win.endMs)
+                parts.add(SpeechWindow(cursor, end, win.speakerHint))
+                cursor = end
+            }
+            return parts
+        }
+
+        internal fun splitLongChunk(
+            chunk: RawSpeechChunk,
+            maxDurationMs: Long = 25_000L,
+            sampleRate: Int = WavFileHelper.SAMPLE_RATE
+        ): List<RawSpeechChunk> {
+            val maxSamples = ((maxDurationMs * sampleRate) / 1000L).toInt().coerceAtLeast(sampleRate)
+            if (chunk.samples.size <= maxSamples) return listOf(chunk)
+
+            val parts = mutableListOf<RawSpeechChunk>()
+            var offset = 0
+            while (offset < chunk.samples.size) {
+                val end = min(offset + maxSamples, chunk.samples.size)
+                val slice = chunk.samples.copyOfRange(offset, end)
+                val sliceStartMs = chunk.startMs + (offset * 1000L) / sampleRate
+                val sliceEndMs = chunk.startMs + (end * 1000L) / sampleRate
+                parts.add(RawSpeechChunk(sliceStartMs, sliceEndMs, slice, chunk.speakerHint))
+                offset = end
+            }
+            return parts
+        }
+
         internal fun alignAndMerge(
             meetingId: String,
             runId: String,
@@ -418,7 +553,11 @@ class LocalTranscriptionEngine(
             turns: List<DiarizationTurn>
         ): List<TranscriptSegmentEntity> {
             val rawEntities = pieces.map { piece ->
-                val speaker = findBestSpeaker(piece.startMs, piece.endMs, turns)
+                val speaker = if (piece.speakerHint >= 0) {
+                    piece.speakerHint
+                } else {
+                    findBestSpeaker(piece.startMs, piece.endMs, turns)
+                }
                 TranscriptSegmentEntity(
                     meetingId = meetingId,
                     runId = runId,

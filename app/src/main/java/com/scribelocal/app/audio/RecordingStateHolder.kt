@@ -25,7 +25,8 @@ data class RecordingUiState(
     val elapsedMs: Long = 0L,
     val amplitude: Float = 0f,
     val liveStatus: String = "",
-    val liveLines: List<LiveTranscriptLine> = emptyList()
+    val liveLines: List<LiveTranscriptLine> = emptyList(),
+    val livePartialText: String = ""
 )
 
 object RecordingStateHolder {

@@ -17,11 +17,15 @@ import com.scribelocal.app.MainActivity
 import com.scribelocal.app.R
 import com.scribelocal.app.ScribeLocalApp
 import com.scribelocal.app.asr.LocalTranscriptionEngine
+import com.scribelocal.app.asr.TranscriptionYieldedException
+import com.scribelocal.app.audio.RecordingPhase
+import com.scribelocal.app.audio.RecordingStateHolder
 import com.scribelocal.app.data.db.MeetingStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -90,6 +94,22 @@ class TranscriptionService : Service() {
                     val meeting = dao.getMeeting(req.meetingId) ?: continue
                     val settings = app.settingsRepository.getSettings()
 
+                    // Priority rule: live recording ALWAYS takes priority over background polish.
+                    // Wait until live recording finishes, then kick into full speed during gaps.
+                    if (RecordingStateHolder.state.value.phase != RecordingPhase.IDLE) {
+                        val hasExistingRun = meeting.activeRunId != null
+                        updateNotification("Queued • waiting for live recording to finish…", 0)
+                        if (!hasExistingRun) {
+                            dao.updateProgress(
+                                meetingId = req.meetingId,
+                                status = MeetingStatus.RECORDED,
+                                progressPercent = 0,
+                                stage = "Queued (waiting for live recording…)"
+                            )
+                        }
+                        RecordingStateHolder.state.first { it.phase == RecordingPhase.IDLE }
+                    }
+
                     dao.updateProgress(
                         meetingId = req.meetingId,
                         status = MeetingStatus.TRANSCRIBING,
@@ -103,7 +123,8 @@ class TranscriptionService : Service() {
                             audioPath = meeting.audioPath,
                             settings = settings,
                             overrideModelId = req.overrideModelId,
-                            overrideLanguage = req.overrideLanguage
+                            overrideLanguage = req.overrideLanguage,
+                            shouldYield = { RecordingStateHolder.state.value.phase != RecordingPhase.IDLE }
                         ) { percent, stage ->
                             updateNotification(stage, percent)
                             dao.updateProgress(
@@ -125,13 +146,32 @@ class TranscriptionService : Service() {
                             segments = output.segments,
                             snippet = snippet
                         )
-                    } catch (e: Exception) {
+                    } catch (_: TranscriptionYieldedException) {
+                        // A new live meeting started! Free RAM immediately and resume after it finishes.
+                        val current = dao.getMeeting(req.meetingId)
+                        val restoreStatus = if (current?.activeRunId != null) {
+                            MeetingStatus.COMPLETED
+                        } else {
+                            MeetingStatus.RECORDED
+                        }
+                        dao.updateProgress(
+                            meetingId = req.meetingId,
+                            status = restoreStatus,
+                            progressPercent = 0,
+                            stage = "Paused while recording next meeting…"
+                        )
+                        queue.add(req)
+                        updateNotification("Paused • yielding CPU/RAM to live recording…", 0)
+                        RecordingStateHolder.state.first { it.phase == RecordingPhase.IDLE }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
                         dao.updateProgress(
                             meetingId = req.meetingId,
                             status = MeetingStatus.FAILED,
                             progressPercent = 0,
                             stage = "Failed",
-                            error = e.message ?: "Transcription failed"
+                            error = e.message ?: "Transcription failed (${e::class.simpleName})"
                         )
                     }
                 }

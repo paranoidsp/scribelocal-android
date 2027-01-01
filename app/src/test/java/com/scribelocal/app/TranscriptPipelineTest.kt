@@ -2,8 +2,10 @@ package com.scribelocal.app
 
 import com.scribelocal.app.asr.DiarizationTurn
 import com.scribelocal.app.asr.LocalTranscriptionEngine
+import com.scribelocal.app.asr.RawSpeechChunk
 import com.scribelocal.app.asr.RawTranscriptPiece
 import com.scribelocal.app.asr.TranscriptStatsAnalyzer
+import com.scribelocal.app.audio.WavFileHelper
 import com.scribelocal.app.data.db.TranscriptSegmentEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -101,5 +103,65 @@ class TranscriptPipelineTest {
         val badScore = TranscriptStatsAnalyzer.analyze(hallucinated, 10000L).estimatedConfidencePercent
         val goodScore = TranscriptStatsAnalyzer.analyze(clean, 10000L).estimatedConfidencePercent
         assertTrue("Expected clean ($goodScore) > hallucinated ($badScore)", goodScore > badScore + 20)
+    }
+
+    @Test
+    fun buildTurnWindowsPreservesMultiSpeakerTurnsInsteadOfCollapsingToOneSpeaker() {
+        // Real timing pattern from a 66s multi-speaker conversation where Silero VAD merged 1s-32s into one chunk
+        val turns = listOf(
+            DiarizationTurn(1030L, 3930L, speaker = 0),
+            DiarizationTurn(5280L, 6750L, speaker = 0),
+            DiarizationTurn(8540L, 10530L, speaker = 1),
+            DiarizationTurn(10150L, 15470L, speaker = 0),
+            DiarizationTurn(14640L, 20970L, speaker = 1),
+            DiarizationTurn(20970L, 26880L, speaker = 2),
+            DiarizationTurn(25650L, 34740L, speaker = 0)
+        )
+
+        val windows = LocalTranscriptionEngine.buildTurnWindows(turns, audioDurationMs = 65_920L)
+        val distinctSpeakers = windows.map { it.speakerHint }.toSet()
+
+        assertEquals(setOf(0, 1, 2), distinctSpeakers)
+        assertTrue("Every turn window must stay <= 24.5s for Whisper safety", windows.all { (it.endMs - it.startMs) <= 24_500L })
+    }
+
+    @Test
+    fun splitLongChunkCapsChunksAt25SecondsForWhisperSafety() {
+        val thirtyOneSecSamples = FloatArray(31 * WavFileHelper.SAMPLE_RATE)
+        val longChunk = RawSpeechChunk(startMs = 1530L, endMs = 32_530L, samples = thirtyOneSecSamples)
+
+        val parts = LocalTranscriptionEngine.splitLongChunk(longChunk, maxDurationMs = 25_000L)
+
+        assertEquals(2, parts.size)
+        assertEquals(1530L, parts[0].startMs)
+        assertEquals(26_530L, parts[0].endMs)
+        assertEquals(26_530L, parts[1].startMs)
+        assertEquals(32_530L, parts[1].endMs)
+        assertTrue(parts.all { it.samples.size <= 25 * WavFileHelper.SAMPLE_RATE })
+    }
+
+    @Test
+    fun selectLiveAsrModelPrefersFastPreviewModelWhenHeavyModelIsActive() {
+        val installed = setOf("parakeet-tdt-0.6b-v2-int8", "moonshine-base-en-int8", "whisper-base")
+        val enPick = com.scribelocal.app.service.RecordingService.selectLiveAsrModel(
+            activeModelId = "parakeet-tdt-0.6b-v2-int8",
+            language = "en",
+            isInstalled = { it in installed }
+        )
+        assertEquals("moonshine-base-en-int8", enPick?.id)
+
+        val hiPick = com.scribelocal.app.service.RecordingService.selectLiveAsrModel(
+            activeModelId = "whisper-large-v3-turbo",
+            language = "hi",
+            isInstalled = { it in setOf("whisper-large-v3-turbo", "whisper-base") }
+        )
+        assertEquals("whisper-base", hiPick?.id)
+
+        val fallbackPick = com.scribelocal.app.service.RecordingService.selectLiveAsrModel(
+            activeModelId = "parakeet-tdt-0.6b-v2-int8",
+            language = "en",
+            isInstalled = { it == "parakeet-tdt-0.6b-v2-int8" }
+        )
+        assertEquals("parakeet-tdt-0.6b-v2-int8", fallbackPick?.id)
     }
 }

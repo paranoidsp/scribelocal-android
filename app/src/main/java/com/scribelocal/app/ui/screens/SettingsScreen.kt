@@ -333,6 +333,13 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.4.0
+                        • Critical fix: Prevented Room ON DELETE CASCADE from wiping saved transcripts and speaker labels when updating meeting status.
+                        • Diarization-first turn-guided transcription: multi-speaker conversations now preserve individual speaker turns instead of collapsing into Speaker 1.
+                        • Faster, battery-friendly live captions: rolling ~2.5s in-progress captions, auto-selection of Moonshine Base / Whisper Base for live preview when installed, and 2-thread live cap.
+                        • Priority-aware background polish: starting a new meeting immediately pauses background transcription to give the live recording 100% CPU/RAM, then resumes at full speed in gaps between meetings.
+                        • Streaming per-window audio reads (<2 MB peak audio RAM) and 20-min diarization slices for 1–3 hour meetings; fixed Moonshine cached_decode resolution and Whisper 30s chunk cap.
+
                         v1.3.0
                         • Recordings are now saved directly in public Recordings/ScribeLocal/ (accessible in any Android file manager, no private duplicate).
                         • Added Share Audio (.wav) button on the Meeting Detail screen alongside Share Transcript.

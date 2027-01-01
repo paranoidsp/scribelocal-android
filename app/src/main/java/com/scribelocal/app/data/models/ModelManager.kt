@@ -621,7 +621,7 @@ class ModelManager(context: Context) {
         val preprocessor = findPreferredOnnx(dir, "preprocess") ?: return null
         val encoder = findPreferredOnnx(dir, "encode") ?: return null
         val uncached = findPreferredOnnx(dir, "uncached_decode") ?: return null
-        val cached = findPreferredOnnx(dir, "cached_decode") ?: return null
+        val cached = findPreferredOnnx(dir, "cached_decode", excludeKeyword = "uncached") ?: return null
         val tokens = findFirstFile(dir) { it.name.endsWith("tokens.txt") } ?: return null
         return ResolvedMoonshineFiles(
             preprocessor = preprocessor.absolutePath,
@@ -632,9 +632,14 @@ class ModelManager(context: Context) {
         )
     }
 
-    private fun findPreferredOnnx(dir: File, keyword: String): File? {
+    private fun findPreferredOnnx(dir: File, keyword: String, excludeKeyword: String? = null): File? {
         val matches = dir.walkTopDown()
-            .filter { it.isFile && it.name.endsWith(".onnx") && it.name.contains(keyword, ignoreCase = true) }
+            .filter {
+                it.isFile &&
+                    it.name.endsWith(".onnx") &&
+                    it.name.contains(keyword, ignoreCase = true) &&
+                    (excludeKeyword == null || !it.name.contains(excludeKeyword, ignoreCase = true))
+            }
             .toList()
         return matches.firstOrNull { it.name.contains("int8", ignoreCase = true) }
             ?: matches.firstOrNull()

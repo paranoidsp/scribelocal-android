@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -20,7 +21,7 @@ interface MeetingDao {
     @Query("SELECT * FROM meetings WHERE id = :meetingId")
     suspend fun getMeeting(meetingId: String): MeetingEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertMeeting(meeting: MeetingEntity)
 
     @Update
@@ -48,6 +49,9 @@ interface MeetingDao {
 
     @Query("SELECT * FROM transcript_runs WHERE meetingId = :meetingId ORDER BY createdAtMs DESC")
     fun observeRuns(meetingId: String): Flow<List<TranscriptRunEntity>>
+
+    @Query("SELECT * FROM transcript_runs WHERE meetingId = :meetingId ORDER BY createdAtMs DESC")
+    suspend fun getRuns(meetingId: String): List<TranscriptRunEntity>
 
     @Query("SELECT * FROM transcript_runs WHERE runId = :runId")
     suspend fun getRun(runId: String): TranscriptRunEntity?
@@ -80,7 +84,7 @@ interface MeetingDao {
         insertRun(run)
         insertSegments(segments)
         val existing = getMeeting(meetingId) ?: return
-        upsertMeeting(
+        updateMeeting(
             existing.copy(
                 status = MeetingStatus.COMPLETED,
                 progressPercent = 100,
@@ -99,7 +103,7 @@ interface MeetingDao {
     suspend fun setActiveRun(meetingId: String, runId: String) {
         val run = getRun(runId) ?: return
         val existing = getMeeting(meetingId) ?: return
-        upsertMeeting(
+        updateMeeting(
             existing.copy(
                 activeRunId = run.runId,
                 modelUsed = run.modelName,
@@ -113,6 +117,30 @@ interface MeetingDao {
     suspend fun deleteRunAndFallback(meetingId: String, runId: String) {
         deleteSegmentsForRun(runId)
         deleteRun(runId)
+        val existing = getMeeting(meetingId) ?: return
+        if (existing.activeRunId == runId || existing.activeRunId == null) {
+            val fallback = getRuns(meetingId).firstOrNull()
+            if (fallback != null) {
+                updateMeeting(
+                    existing.copy(
+                        activeRunId = fallback.runId,
+                        modelUsed = fallback.modelName,
+                        languageUsed = fallback.languageRequested,
+                        speakerCount = fallback.speakerCount
+                    )
+                )
+            } else {
+                updateMeeting(
+                    existing.copy(
+                        activeRunId = null,
+                        modelUsed = null,
+                        languageUsed = null,
+                        speakerCount = 0,
+                        summarySnippet = ""
+                    )
+                )
+            }
+        }
     }
 
     @Query("SELECT * FROM speaker_labels WHERE meetingId = :meetingId")
