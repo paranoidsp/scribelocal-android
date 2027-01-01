@@ -6,27 +6,33 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class ModelInstallState {
     data object NotInstalled : ModelInstallState()
     data class Downloading(val progress: Float, val statusText: String) : ModelInstallState()
+    data class Paused(val progress: Float, val statusText: String) : ModelInstallState()
     data class Installed(val sizeBytes: Long) : ModelInstallState()
-    data class Error(val message: String) : ModelInstallState()
+    data class Error(val message: String, val canResume: Boolean = false) : ModelInstallState()
 }
 
 data class ResolvedTransducerFiles(
@@ -50,15 +56,31 @@ data class ResolvedMoonshineFiles(
     val tokens: String
 )
 
+private data class RemoteFileInfo(
+    val contentLength: Long,
+    val supportsRanges: Boolean
+)
+
 class ModelManager(context: Context) {
+
+    companion object {
+        // 8 MB verified chunks — like rsync --partial / segmented downloads
+        private const val CHUNK_SIZE_BYTES = 8L * 1024L * 1024L
+        private const val CHUNKED_THRESHOLD_BYTES = 16L * 1024L * 1024L
+        private const val PARALLEL_CHUNKS = 2
+        private const val MAX_CHUNK_RETRIES = 4
+    }
 
     private val modelsRootDir = File(context.filesDir, "models").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val pausedByUser = ConcurrentHashMap<String, Boolean>()
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -72,6 +94,8 @@ class ModelManager(context: Context) {
 
     fun modelDir(modelId: String): File = File(modelsRootDir, modelId)
 
+    private fun tempDir(modelId: String): File = File(modelsRootDir, "$modelId.tmp")
+
     private fun readyMarker(modelId: String): File = File(modelDir(modelId), ".ready")
 
     fun isInstalled(modelId: String): Boolean = readyMarker(modelId).exists()
@@ -81,10 +105,17 @@ class ModelManager(context: Context) {
         for (spec in ModelCatalog.allModels) {
             if (activeJobs.containsKey(spec.id)) continue
             val dir = modelDir(spec.id)
-            current[spec.id] = if (readyMarker(spec.id).exists()) {
-                ModelInstallState.Installed(directorySize(dir))
-            } else {
-                ModelInstallState.NotInstalled
+            val tmp = tempDir(spec.id)
+            current[spec.id] = when {
+                readyMarker(spec.id).exists() -> ModelInstallState.Installed(directorySize(dir))
+                hasPartialProgress(spec, tmp) -> {
+                    val savedBytes = computeSavedBytes(spec, tmp)
+                    val totalBytes = (spec.approxSizeMb.toLong() * 1024L * 1024L).coerceAtLeast(savedBytes + 1L)
+                    val frac = (savedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.01f, 0.99f)
+                    val dlMb = savedBytes / (1024 * 1024)
+                    ModelInstallState.Paused(frac, "Paused • $dlMb / ${spec.approxSizeMb} MB saved")
+                }
+                else -> ModelInstallState.NotInstalled
             }
         }
         _states.value = current
@@ -92,89 +123,96 @@ class ModelManager(context: Context) {
 
     fun downloadModel(spec: ModelSpec) {
         if (activeJobs.containsKey(spec.id)) return
+        pausedByUser.remove(spec.id)
+
         val job = scope.launch {
             val targetDir = modelDir(spec.id)
-            val tempDir = File(modelsRootDir, "${spec.id}.tmp")
-            val tempArchive = File(modelsRootDir, "${spec.id}.download")
+            val tmp = tempDir(spec.id).apply { mkdirs() }
             try {
-                updateState(spec.id, ModelInstallState.Downloading(0f, "Connecting…"))
-                tempDir.deleteRecursively()
-                tempDir.mkdirs()
-                if (tempArchive.exists()) tempArchive.delete()
+                val initialSaved = computeSavedBytes(spec, tmp)
+                val approxTotalBytes = (spec.approxSizeMb.toLong() * 1024L * 1024L).coerceAtLeast(1L)
+                val startFrac = (initialSaved.toFloat() / approxTotalBytes.toFloat()).coerceIn(0f, 0.99f)
+                updateState(
+                    spec.id,
+                    ModelInstallState.Downloading(
+                        startFrac,
+                        if (initialSaved > 0L) "Resuming from ${initialSaved / (1024 * 1024)} MB…" else "Connecting to Hugging Face…"
+                    )
+                )
 
-                val request = Request.Builder()
-                    .url(spec.downloadUrl)
-                    .header("User-Agent", "ScribeLocal-Android/1.0")
-                    .build()
+                var completedFilesBytes = 0L
+                val totalFiles = spec.files.size
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP ${response.code}: ${response.message}")
+                for ((index, fileSpec) in spec.files.withIndex()) {
+                    val destFile = File(tmp, fileSpec.fileName)
+                    if (destFile.exists() && destFile.length() > 0L) {
+                        completedFilesBytes += destFile.length()
+                        continue
                     }
-                    val body = response.body ?: throw IllegalStateException("Empty download response")
-                    val totalBytes = body.contentLength()
-                    val destFile = if (spec.format == DownloadFormat.SINGLE_ONNX) {
-                        File(tempDir, spec.singleFileName ?: "${spec.id}.onnx")
+
+                    val partFile = File(tmp, "${fileSpec.fileName}.part")
+                    val metaFile = File(tmp, "${fileSpec.fileName}.chunks")
+
+                    val remoteInfo = probeRemoteFile(fileSpec.url)
+                    if (remoteInfo.supportsRanges && remoteInfo.contentLength >= CHUNKED_THRESHOLD_BYTES) {
+                        downloadChunkedFile(
+                            url = fileSpec.url,
+                            partFile = partFile,
+                            metaFile = metaFile,
+                            destFile = destFile,
+                            totalFileBytes = remoteInfo.contentLength,
+                            fileIndex = index + 1,
+                            totalFiles = totalFiles,
+                            spec = spec,
+                            completedBeforeBytes = completedFilesBytes,
+                            approxTotalBytes = approxTotalBytes
+                        )
                     } else {
-                        tempArchive
+                        downloadSingleStreamWithResume(
+                            url = fileSpec.url,
+                            partFile = partFile,
+                            destFile = destFile,
+                            fileIndex = index + 1,
+                            totalFiles = totalFiles,
+                            spec = spec,
+                            completedBeforeBytes = completedFilesBytes,
+                            approxTotalBytes = approxTotalBytes
+                        )
                     }
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(destFile).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            var downloaded = 0L
-                            var lastEmit = 0L
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmit > 150) {
-                                    lastEmit = now
-                                    val frac = if (totalBytes > 0) {
-                                        (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                    } else {
-                                        0f
-                                    }
-                                    val dlMb = downloaded / (1024 * 1024)
-                                    val totMb = if (totalBytes > 0) totalBytes / (1024 * 1024) else spec.approxSizeMb.toLong()
-                                    val progressCap = if (spec.format == DownloadFormat.TAR_BZ2) frac * 0.85f else frac
-                                    updateState(
-                                        spec.id,
-                                        ModelInstallState.Downloading(
-                                            progress = progressCap,
-                                            statusText = "Downloading ${dlMb} / ${totMb} MB"
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    metaFile.delete()
+                    completedFilesBytes += destFile.length()
                 }
 
-                if (spec.format == DownloadFormat.TAR_BZ2) {
-                    updateState(spec.id, ModelInstallState.Downloading(0.88f, "Extracting archive…"))
-                    extractTarBz2(tempArchive, tempDir)
-                    tempArchive.delete()
-                }
-
-                File(tempDir, ".ready").writeText("ok")
+                File(tmp, ".ready").writeText("ok")
                 targetDir.deleteRecursively()
-                if (!tempDir.renameTo(targetDir)) {
-                    tempDir.copyRecursively(targetDir, overwrite = true)
-                    tempDir.deleteRecursively()
+                if (!tmp.renameTo(targetDir)) {
+                    tmp.copyRecursively(targetDir, overwrite = true)
+                    tmp.deleteRecursively()
                 }
                 updateState(spec.id, ModelInstallState.Installed(directorySize(targetDir)))
             } catch (e: CancellationException) {
-                tempDir.deleteRecursively()
-                tempArchive.delete()
-                updateState(spec.id, ModelInstallState.NotInstalled)
+                if (pausedByUser.remove(spec.id) == true) {
+                    val saved = computeSavedBytes(spec, tmp)
+                    val total = (spec.approxSizeMb.toLong() * 1024L * 1024L).coerceAtLeast(saved + 1L)
+                    val frac = (saved.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                    updateState(
+                        spec.id,
+                        ModelInstallState.Paused(frac, "Paused • ${saved / (1024 * 1024)} / ${spec.approxSizeMb} MB saved")
+                    )
+                } else {
+                    tmp.deleteRecursively()
+                    updateState(spec.id, ModelInstallState.NotInstalled)
+                }
                 throw e
             } catch (e: Exception) {
-                tempDir.deleteRecursively()
-                tempArchive.delete()
-                updateState(spec.id, ModelInstallState.Error(e.message ?: "Download failed"))
+                val hasSaved = hasPartialProgress(spec, tmp)
+                updateState(
+                    spec.id,
+                    ModelInstallState.Error(
+                        message = e.message ?: "Download failed",
+                        canResume = hasSaved
+                    )
+                )
             } finally {
                 activeJobs.remove(spec.id)
             }
@@ -182,8 +220,16 @@ class ModelManager(context: Context) {
         activeJobs[spec.id] = job
     }
 
-    fun cancelDownload(modelId: String) {
+    fun pauseDownload(modelId: String) {
+        if (!activeJobs.containsKey(modelId)) return
+        pausedByUser[modelId] = true
         activeJobs.remove(modelId)?.cancel()
+    }
+
+    fun cancelDownload(modelId: String) {
+        pausedByUser.remove(modelId)
+        activeJobs.remove(modelId)?.cancel()
+        tempDir(modelId).deleteRecursively()
         updateState(modelId, ModelInstallState.NotInstalled)
     }
 
@@ -191,6 +237,318 @@ class ModelManager(context: Context) {
         cancelDownload(modelId)
         modelDir(modelId).deleteRecursively()
         updateState(modelId, ModelInstallState.NotInstalled)
+    }
+
+    private fun probeRemoteFile(url: String): RemoteFileInfo {
+        val headReq = Request.Builder()
+            .url(url)
+            .head()
+            .header("User-Agent", "ScribeLocal-Android/1.0.1")
+            .build()
+        return runCatching {
+            httpClient.newCall(headReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use RemoteFileInfo(-1L, false)
+                val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                val acceptRanges = resp.header("Accept-Ranges")
+                val supports = acceptRanges.equals("bytes", ignoreCase = true) && len > 0L
+                RemoteFileInfo(len, supports)
+            }
+        }.getOrDefault(RemoteFileInfo(-1L, false))
+    }
+
+    /**
+     * Splits a large file into verified 8 MB chunks, downloads up to 2 chunks concurrently
+     * via HTTP Range requests, and persists a chunk completion bitmap (.chunks) after every
+     * verified chunk so pause/resume or network drops never re-download completed parts.
+     */
+    private suspend fun downloadChunkedFile(
+        url: String,
+        partFile: File,
+        metaFile: File,
+        destFile: File,
+        totalFileBytes: Long,
+        fileIndex: Int,
+        totalFiles: Int,
+        spec: ModelSpec,
+        completedBeforeBytes: Long,
+        approxTotalBytes: Long
+    ) {
+        val numChunks = ((totalFileBytes + CHUNK_SIZE_BYTES - 1L) / CHUNK_SIZE_BYTES).toInt()
+        val chunkDone = loadChunkBitmap(metaFile, numChunks, totalFileBytes)
+
+        // Pre-allocate or validate partFile size
+        if (!partFile.exists() || partFile.length() != totalFileBytes) {
+            RandomAccessFile(partFile, "rw").use { raf ->
+                raf.setLength(totalFileBytes)
+            }
+            // If file size changed, reset bitmap
+            chunkDone.fill(false)
+            saveChunkBitmap(metaFile, totalFileBytes, chunkDone)
+        }
+
+        val initialCompletedInFile = (0 until numChunks).sumOf { idx ->
+            if (chunkDone[idx]) chunkLength(idx, totalFileBytes) else 0L
+        }
+        val downloadedInFile = AtomicLong(initialCompletedInFile)
+        val metaLock = Any()
+        val lastEmitMs = AtomicLong(0L)
+        val semaphore = Semaphore(PARALLEL_CHUNKS)
+
+        fun emitProgress(statusOverride: String? = null) {
+            val now = System.currentTimeMillis()
+            if (statusOverride == null && now - lastEmitMs.get() < 150L) return
+            lastEmitMs.set(now)
+            val overall = completedBeforeBytes + downloadedInFile.get()
+            val denom = maxOf(approxTotalBytes, overall + 1L)
+            val frac = (overall.toFloat() / denom.toFloat()).coerceIn(0f, 0.99f)
+            val dlMb = overall / (1024 * 1024)
+            val totMb = maxOf(spec.approxSizeMb.toLong(), dlMb)
+            val doneChunks = synchronized(metaLock) { chunkDone.count { it } }
+            val text = statusOverride ?: if (totalFiles > 1) {
+                "Downloading $dlMb / $totMb MB • Part $doneChunks/$numChunks (file $fileIndex/$totalFiles)"
+            } else {
+                "Downloading $dlMb / $totMb MB • Part $doneChunks/$numChunks"
+            }
+            updateState(spec.id, ModelInstallState.Downloading(frac, text))
+        }
+
+        emitProgress()
+
+        val pendingIndices = (0 until numChunks).filter { !chunkDone[it] }
+
+        coroutineScope {
+            pendingIndices.map { chunkIdx ->
+                async(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        val start = chunkIdx * CHUNK_SIZE_BYTES
+                        val expectedLen = chunkLength(chunkIdx, totalFileBytes)
+                        val end = start + expectedLen - 1L
+
+                        var lastErr: Exception? = null
+                        var succeeded = false
+
+                        for (attempt in 1..MAX_CHUNK_RETRIES) {
+                            var writtenThisAttempt = 0L
+                            try {
+                                val req = Request.Builder()
+                                    .url(url)
+                                    .header("User-Agent", "ScribeLocal-Android/1.0.1")
+                                    .header("Range", "bytes=$start-$end")
+                                    .build()
+
+                                httpClient.newCall(req).execute().use { resp ->
+                                    if (resp.code != 206 && resp.code != 200) {
+                                        throw IOException("HTTP ${resp.code}: ${resp.message}")
+                                    }
+                                    val body = resp.body ?: throw IOException("Empty chunk body")
+                                    body.byteStream().use { input ->
+                                        RandomAccessFile(partFile, "rw").use { raf ->
+                                            raf.seek(start)
+                                            val buf = ByteArray(64 * 1024)
+                                            while (writtenThisAttempt < expectedLen) {
+                                                val toRead = minOf(buf.size.toLong(), expectedLen - writtenThisAttempt).toInt()
+                                                val read = input.read(buf, 0, toRead)
+                                                if (read == -1) break
+                                                raf.write(buf, 0, read)
+                                                writtenThisAttempt += read
+                                                downloadedInFile.addAndGet(read.toLong())
+                                                emitProgress()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (writtenThisAttempt != expectedLen) {
+                                    throw IOException("Short chunk ($writtenThisAttempt / $expectedLen bytes)")
+                                }
+
+                                synchronized(metaLock) {
+                                    chunkDone[chunkIdx] = true
+                                    saveChunkBitmap(metaFile, totalFileBytes, chunkDone)
+                                }
+                                emitProgress()
+                                succeeded = true
+                                break
+                            } catch (e: CancellationException) {
+                                downloadedInFile.addAndGet(-writtenThisAttempt)
+                                throw e
+                            } catch (e: Exception) {
+                                downloadedInFile.addAndGet(-writtenThisAttempt)
+                                lastErr = e
+                                if (attempt < MAX_CHUNK_RETRIES) {
+                                    val waitSec = attempt * 2
+                                    emitProgress("Retrying part ${chunkIdx + 1}/$numChunks ($attempt/$MAX_CHUNK_RETRIES) in ${waitSec}s…")
+                                    delay(waitSec * 1000L)
+                                }
+                            }
+                        }
+
+                        if (!succeeded) {
+                            throw lastErr ?: IOException("Chunk $chunkIdx failed")
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        if (destFile.exists()) destFile.delete()
+        if (!partFile.renameTo(destFile)) {
+            partFile.copyTo(destFile, overwrite = true)
+            partFile.delete()
+        }
+    }
+
+    private suspend fun downloadSingleStreamWithResume(
+        url: String,
+        partFile: File,
+        destFile: File,
+        fileIndex: Int,
+        totalFiles: Int,
+        spec: ModelSpec,
+        completedBeforeBytes: Long,
+        approxTotalBytes: Long
+    ) {
+        var lastError: Exception? = null
+        for (attempt in 1..MAX_CHUNK_RETRIES) {
+            try {
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "ScribeLocal-Android/1.0.1")
+                if (existingBytes > 0L) {
+                    reqBuilder.header("Range", "bytes=$existingBytes-")
+                }
+
+                httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val isResume = response.code == 206
+                    if (!response.isSuccessful && response.code != 416) {
+                        throw IOException("HTTP ${response.code}: ${response.message}")
+                    }
+                    if (response.code == 416) {
+                        partFile.delete()
+                        throw IOException("Range mismatch, restarting file")
+                    }
+
+                    val body = response.body ?: throw IOException("Empty download body")
+                    val appendMode = isResume && existingBytes > 0L
+                    var downloadedThisFile = if (appendMode) existingBytes else 0L
+                    val contentLen = body.contentLength()
+                    val expectedFileBytes = if (contentLen > 0L) downloadedThisFile + contentLen else -1L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(partFile, appendMode).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var lastEmit = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                downloadedThisFile += read
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 150) {
+                                    lastEmit = now
+                                    val overall = completedBeforeBytes + downloadedThisFile
+                                    val denom = maxOf(approxTotalBytes, overall + 1L)
+                                    val frac = (overall.toFloat() / denom.toFloat()).coerceIn(0f, 0.99f)
+                                    val dlMb = overall / (1024 * 1024)
+                                    val totMb = maxOf(spec.approxSizeMb.toLong(), dlMb)
+                                    val label = if (totalFiles > 1) {
+                                        "Downloading $dlMb / $totMb MB (file $fileIndex/$totalFiles)"
+                                    } else {
+                                        "Downloading $dlMb / $totMb MB"
+                                    }
+                                    updateState(spec.id, ModelInstallState.Downloading(frac, label))
+                                }
+                            }
+                        }
+                    }
+
+                    if (expectedFileBytes > 0L && partFile.length() < expectedFileBytes) {
+                        throw IOException("Incomplete download (${partFile.length()} / $expectedFileBytes bytes)")
+                    }
+                }
+
+                if (destFile.exists()) destFile.delete()
+                if (!partFile.renameTo(destFile)) {
+                    partFile.copyTo(destFile, overwrite = true)
+                    partFile.delete()
+                }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < MAX_CHUNK_RETRIES) {
+                    val waitSec = attempt * 2
+                    updateState(
+                        spec.id,
+                        ModelInstallState.Downloading(
+                            progress = (completedBeforeBytes.toFloat() / approxTotalBytes.toFloat()).coerceIn(0f, 0.95f),
+                            statusText = "Network hiccup — retrying ($attempt/$MAX_CHUNK_RETRIES) in ${waitSec}s…"
+                        )
+                    )
+                    delay(waitSec * 1000L)
+                }
+            }
+        }
+        throw lastError ?: IOException("Download failed after $MAX_CHUNK_RETRIES attempts")
+    }
+
+    private fun chunkLength(chunkIndex: Int, totalBytes: Long): Long {
+        val start = chunkIndex * CHUNK_SIZE_BYTES
+        return minOf(CHUNK_SIZE_BYTES, totalBytes - start)
+    }
+
+    private fun loadChunkBitmap(metaFile: File, numChunks: Int, expectedTotalBytes: Long): BooleanArray {
+        val arr = BooleanArray(numChunks)
+        if (!metaFile.exists()) return arr
+        val lines = runCatching { metaFile.readLines() }.getOrDefault(emptyList())
+        if (lines.size < 2) return arr
+        if (lines[0].toLongOrNull() != expectedTotalBytes) return arr
+        val bits = lines[1]
+        for (i in 0 until minOf(numChunks, bits.length)) {
+            arr[i] = bits[i] == '1'
+        }
+        return arr
+    }
+
+    private fun saveChunkBitmap(metaFile: File, totalBytes: Long, chunkDone: BooleanArray) {
+        val sb = StringBuilder(chunkDone.size)
+        for (done in chunkDone) sb.append(if (done) '1' else '0')
+        metaFile.writeText("$totalBytes\n$sb")
+    }
+
+    private fun hasPartialProgress(spec: ModelSpec, tmp: File): Boolean {
+        if (!tmp.exists()) return false
+        return computeSavedBytes(spec, tmp) > 0L
+    }
+
+    private fun computeSavedBytes(spec: ModelSpec, tmp: File): Long {
+        if (!tmp.exists()) return 0L
+        var total = 0L
+        for (f in spec.files) {
+            val dest = File(tmp, f.fileName)
+            if (dest.exists()) {
+                total += dest.length()
+                continue
+            }
+            val meta = File(tmp, "${f.fileName}.chunks")
+            if (meta.exists()) {
+                val lines = runCatching { meta.readLines() }.getOrDefault(emptyList())
+                val fileBytes = lines.getOrNull(0)?.toLongOrNull() ?: 0L
+                val bits = lines.getOrNull(1) ?: ""
+                if (fileBytes > 0L) {
+                    for (i in bits.indices) {
+                        if (bits[i] == '1') total += chunkLength(i, fileBytes)
+                    }
+                }
+            } else {
+                val part = File(tmp, "${f.fileName}.part")
+                if (part.exists()) total += part.length()
+            }
+        }
+        return total
     }
 
     fun downloadEssentialPipelineModels() {
@@ -284,38 +642,6 @@ class ModelManager(context: Context) {
 
     private fun findFirstFile(dir: File, predicate: (File) -> Boolean): File? {
         return dir.walkTopDown().firstOrNull { it.isFile && predicate(it) }
-    }
-
-    private fun extractTarBz2(archive: File, destDir: File) {
-        val canonicalDest = destDir.canonicalPath
-        FileInputStream(archive).use { fis ->
-            BufferedInputStream(fis).use { bis ->
-                BZip2CompressorInputStream(bis).use { bzis ->
-                    TarArchiveInputStream(bzis).use { tis ->
-                        var entry = tis.nextEntry
-                        val buffer = ByteArray(64 * 1024)
-                        while (entry != null) {
-                            val outFile = File(destDir, entry.name)
-                            if (!outFile.canonicalPath.startsWith(canonicalDest)) {
-                                throw SecurityException("Blocked path traversal in archive: ${entry.name}")
-                            }
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos ->
-                                    var len: Int
-                                    while (tis.read(buffer).also { len = it } != -1) {
-                                        fos.write(buffer, 0, len)
-                                    }
-                                }
-                            }
-                            entry = tis.nextEntry
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private fun directorySize(dir: File): Long {

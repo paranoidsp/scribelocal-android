@@ -18,6 +18,8 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -73,7 +75,7 @@ fun ModelsScreen() {
                     Column {
                         Text("On-Device Models", fontWeight = FontWeight.Bold)
                         Text(
-                            "Downloaded from GitHub Releases • 100% Local",
+                            "Hugging Face • Chunked & Resumable • 100% Local",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -97,7 +99,7 @@ fun ModelsScreen() {
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
-                                "Recommended: VAD + Speaker Diarization Pack (~33 MB)",
+                                "Recommended: VAD + Speaker Diarization Pack (~29 MB)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
@@ -127,6 +129,7 @@ fun ModelsScreen() {
                     isActive = settings?.activeAsrModelId == spec.id,
                     isAsr = true,
                     onDownload = { app.modelManager.downloadModel(spec) },
+                    onPause = { app.modelManager.pauseDownload(spec.id) },
                     onCancel = { app.modelManager.cancelDownload(spec.id) },
                     onDelete = { app.modelManager.deleteModel(spec.id) },
                     onSelectActive = {
@@ -145,6 +148,7 @@ fun ModelsScreen() {
                     isActive = settings?.activeAsrModelId == spec.id,
                     isAsr = true,
                     onDownload = { app.modelManager.downloadModel(spec) },
+                    onPause = { app.modelManager.pauseDownload(spec.id) },
                     onCancel = { app.modelManager.cancelDownload(spec.id) },
                     onDelete = { app.modelManager.deleteModel(spec.id) },
                     onSelectActive = {
@@ -163,6 +167,7 @@ fun ModelsScreen() {
                     isActive = false,
                     isAsr = false,
                     onDownload = { app.modelManager.downloadModel(spec) },
+                    onPause = { app.modelManager.pauseDownload(spec.id) },
                     onCancel = { app.modelManager.cancelDownload(spec.id) },
                     onDelete = { app.modelManager.deleteModel(spec.id) },
                     onSelectActive = {}
@@ -190,6 +195,7 @@ private fun ModelCard(
     isActive: Boolean,
     isAsr: Boolean,
     onDownload: () -> Unit,
+    onPause: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
     onSelectActive: () -> Unit
@@ -268,8 +274,36 @@ private fun ModelCard(
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
+                        IconButton(onClick = onPause) {
+                            Icon(Icons.Default.Pause, contentDescription = "Pause download")
+                        }
                         IconButton(onClick = onCancel) {
-                            Icon(Icons.Default.Close, contentDescription = "Cancel download")
+                            Icon(Icons.Default.Close, contentDescription = "Cancel and discard")
+                        }
+                    }
+                }
+                is ModelInstallState.Paused -> {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            state.statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { state.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = onDownload) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Resume")
+                            }
+                            OutlinedButton(onClick = onCancel) {
+                                Text("Discard")
+                            }
                         }
                     }
                 }
@@ -310,8 +344,17 @@ private fun ModelCard(
                         color = MaterialTheme.colorScheme.error
                     )
                     Spacer(Modifier.height(6.dp))
-                    Button(onClick = onDownload) {
-                        Text("Retry Download")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onDownload) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (state.canResume) "Resume Download" else "Retry Download")
+                        }
+                        if (state.canResume) {
+                            OutlinedButton(onClick = onCancel) {
+                                Text("Discard")
+                            }
+                        }
                     }
                 }
             }

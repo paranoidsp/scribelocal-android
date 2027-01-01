@@ -14,10 +14,10 @@ enum class AsrArchitecture {
     NONE
 }
 
-enum class DownloadFormat {
-    TAR_BZ2,
-    SINGLE_ONNX
-}
+data class ModelFileSpec(
+    val fileName: String,
+    val url: String
+)
 
 data class ModelSpec(
     val id: String,
@@ -26,13 +26,11 @@ data class ModelSpec(
     val description: String,
     val category: ModelCategory,
     val architecture: AsrArchitecture,
-    val downloadUrl: String,
-    val format: DownloadFormat,
+    val files: List<ModelFileSpec>,
     val approxSizeMb: Int,
     val license: String,
     val languages: List<String>,
-    val supportsLanguageSelection: Boolean = false,
-    val singleFileName: String? = null
+    val supportsLanguageSelection: Boolean = false
 )
 
 data class LanguageOption(
@@ -47,6 +45,12 @@ object ModelCatalog {
     const val VAD_MODEL_ID = "silero-vad"
     const val DIARIZATION_SEG_MODEL_ID = "pyannote-segmentation-3-0"
     const val DIARIZATION_EMB_MODEL_ID = "3dspeaker-eres2net-en"
+
+    private fun hf(repo: String, file: String): ModelFileSpec =
+        ModelFileSpec(
+            fileName = file,
+            url = "https://huggingface.co/$repo/resolve/main/$file"
+        )
 
     val supportedLanguages = listOf(
         LanguageOption("en", "English", "English"),
@@ -65,9 +69,13 @@ object ModelCatalog {
             description = "600M-parameter FastConformer-TDT (INT8) with built-in punctuation & capitalization. Fast and accurate for long English meetings.",
             category = ModelCategory.ASR_ENGLISH,
             architecture = AsrArchitecture.NEMO_TRANSDUCER,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 460,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "encoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "decoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "joiner.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "tokens.txt")
+            ),
+            approxSizeMb = 631,
             license = "CC-BY-4.0",
             languages = listOf("English")
         ),
@@ -78,38 +86,49 @@ object ModelCatalog {
             description = "Edge-optimized INT8 English ASR model. Smaller download and lower memory footprint for older or mid-range phones.",
             category = ModelCategory.ASR_ENGLISH,
             architecture = AsrArchitecture.MOONSHINE,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-int8.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 239,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-moonshine-base-en-int8", "preprocess.onnx"),
+                hf("csukuangfj/sherpa-onnx-moonshine-base-en-int8", "encode.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-moonshine-base-en-int8", "uncached_decode.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-moonshine-base-en-int8", "cached_decode.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-moonshine-base-en-int8", "tokens.txt")
+            ),
+            approxSizeMb = 274,
             license = "MIT",
             languages = listOf("English")
         ),
 
         // --- Multilingual & Indian Languages (English, Hindi, Telugu, Sanskrit) ---
         ModelSpec(
-            id = "whisper-large-v3-turbo",
-            name = "Whisper Large-v3 Turbo (INT8)",
-            subtitle = "Best for Hindi, Telugu, Sanskrit & English",
-            description = "OpenAI's fast multilingual Whisper Large-v3 Turbo quantized to INT8. Supports English, Hindi, Telugu, Sanskrit, and 95+ languages.",
+            id = "whisper-small",
+            name = "Whisper Small (INT8)",
+            subtitle = "Recommended Multilingual • Hindi, Telugu, Sanskrit & English",
+            description = "Balanced INT8 multilingual Whisper model with strong accuracy for English, Hindi, Telugu, and Sanskrit.",
             category = ModelCategory.ASR_MULTILINGUAL_INDIC,
             architecture = AsrArchitecture.WHISPER,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-turbo.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 538,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-whisper-small", "small-encoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-small", "small-decoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-small", "small-tokens.txt")
+            ),
+            approxSizeMb = 358,
             license = "MIT",
             languages = listOf("English", "Hindi", "Telugu", "Sanskrit", "95+ more"),
             supportsLanguageSelection = true
         ),
         ModelSpec(
-            id = "whisper-small",
-            name = "Whisper Small (INT8)",
-            subtitle = "Balanced Multilingual & Indian Languages",
-            description = "Solid multilingual accuracy for English, Hindi, Telugu, and Sanskrit with lower RAM usage than Large-v3 Turbo.",
+            id = "whisper-large-v3-turbo",
+            name = "Whisper Large-v3 Turbo (INT8)",
+            subtitle = "Highest Accuracy Multilingual & Indian Languages",
+            description = "OpenAI's top-accuracy Whisper Large-v3 Turbo (INT8). Best for Hindi, Telugu, Sanskrit, English, and 95+ languages.",
             category = ModelCategory.ASR_MULTILINGUAL_INDIC,
             architecture = AsrArchitecture.WHISPER,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-small.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 610,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-whisper-turbo", "turbo-encoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-turbo", "turbo-decoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-turbo", "turbo-tokens.txt")
+            ),
+            approxSizeMb = 989,
             license = "MIT",
             languages = listOf("English", "Hindi", "Telugu", "Sanskrit", "95+ more"),
             supportsLanguageSelection = true
@@ -117,13 +136,16 @@ object ModelCatalog {
         ModelSpec(
             id = "whisper-base",
             name = "Whisper Base (INT8)",
-            subtitle = "Compact Multilingual",
-            description = "Small multilingual Whisper checkpoint (~198 MB) for faster transcription on constrained devices.",
+            subtitle = "Compact & Fast Multilingual",
+            description = "Lightweight multilingual Whisper checkpoint (~153 MB) for faster transcription on constrained devices.",
             category = ModelCategory.ASR_MULTILINGUAL_INDIC,
             architecture = AsrArchitecture.WHISPER,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 198,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-whisper-base", "base-encoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-base", "base-decoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-whisper-base", "base-tokens.txt")
+            ),
+            approxSizeMb = 153,
             license = "MIT",
             languages = listOf("English", "Hindi", "Telugu", "Sanskrit", "95+ more"),
             supportsLanguageSelection = true
@@ -135,9 +157,13 @@ object ModelCatalog {
             description = "Multilingual Parakeet TDT (INT8) supporting English plus 24 European languages with automatic language detection.",
             category = ModelCategory.ASR_MULTILINGUAL_INDIC,
             architecture = AsrArchitecture.NEMO_TRANSDUCER,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 465,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "encoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "decoder.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "joiner.int8.onnx"),
+                hf("csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "tokens.txt")
+            ),
+            approxSizeMb = 640,
             license = "CC-BY-4.0",
             languages = listOf("English", "24 EU languages")
         ),
@@ -150,23 +176,24 @@ object ModelCatalog {
             description = "Tiny neural voice activity detector that splits multi-hour meetings into clean speech segments and skips silence.",
             category = ModelCategory.PIPELINE_VAD,
             architecture = AsrArchitecture.NONE,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-            format = DownloadFormat.SINGLE_ONNX,
-            approxSizeMb = 1,
+            files = listOf(
+                hf("csukuangfj/vad", "silero_vad.onnx")
+            ),
+            approxSizeMb = 2,
             license = "MIT",
-            languages = listOf("Language-agnostic"),
-            singleFileName = "silero_vad.onnx"
+            languages = listOf("Language-agnostic")
         ),
         ModelSpec(
             id = DIARIZATION_SEG_MODEL_ID,
-            name = "Pyannote Segmentation 3.0",
+            name = "Pyannote Segmentation 3.0 (INT8)",
             subtitle = "Speaker Diarization • Turn Detection",
             description = "Detects when different speakers start and stop talking in a meeting.",
             category = ModelCategory.PIPELINE_DIARIZATION,
             architecture = AsrArchitecture.NONE,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
-            format = DownloadFormat.TAR_BZ2,
-            approxSizeMb = 7,
+            files = listOf(
+                hf("csukuangfj/sherpa-onnx-pyannote-segmentation-3-0", "model.int8.onnx")
+            ),
+            approxSizeMb = 2,
             license = "MIT",
             languages = listOf("Language-agnostic")
         ),
@@ -177,12 +204,12 @@ object ModelCatalog {
             description = "Extracts voice embeddings to cluster and separate individual speakers throughout long meetings.",
             category = ModelCategory.PIPELINE_DIARIZATION,
             architecture = AsrArchitecture.NONE,
-            downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",
-            format = DownloadFormat.SINGLE_ONNX,
+            files = listOf(
+                hf("csukuangfj/speaker-embedding-models", "3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx")
+            ),
             approxSizeMb = 25,
             license = "Apache-2.0",
-            languages = listOf("Language-agnostic"),
-            singleFileName = "3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx"
+            languages = listOf("Language-agnostic")
         )
     )
 
