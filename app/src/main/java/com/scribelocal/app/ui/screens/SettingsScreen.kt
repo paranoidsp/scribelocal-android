@@ -1,0 +1,280 @@
+package com.scribelocal.app.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.scribelocal.app.BuildConfig
+import com.scribelocal.app.ScribeLocalApp
+import com.scribelocal.app.data.models.ModelCatalog
+import com.scribelocal.app.data.settings.AppSettings
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen() {
+    val context = LocalContext.current
+    val app = context.applicationContext as ScribeLocalApp
+    val scope = rememberCoroutineScope()
+
+    val settings by app.settingsRepository.settingsFlow.collectAsState(initial = AppSettings())
+    val activeModel = ModelCatalog.findById(settings.activeAsrModelId)
+    var showLicensesDialog by remember { mutableStateOf(false) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings", fontWeight = FontWeight.Bold) }
+            )
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            item(key = "active_model") {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Transcription Engine",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Active Model: ${activeModel?.name ?: settings.activeAsrModelId}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            "Change or download additional models (Parakeet, Whisper, Moonshine) in the Models tab.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            item(key = "language_card") {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Transcription Language (Whisper Models)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Used when transcribing with multilingual Whisper models (English, Hindi, Telugu, Sanskrit). Parakeet v2 is English-only.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        ModelCatalog.supportedLanguages.forEach { lang ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        scope.launch { app.settingsRepository.setTranscriptionLanguage(lang.code) }
+                                    }
+                            ) {
+                                RadioButton(
+                                    selected = settings.transcriptionLanguage == lang.code,
+                                    onClick = {
+                                        scope.launch { app.settingsRepository.setTranscriptionLanguage(lang.code) }
+                                    }
+                                )
+                                Text("${lang.displayName} (${lang.nativeName})")
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "diarization_card") {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Speaker Diarization",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Separate voices into Speaker 1, Speaker 2, etc. (Requires Pyannote + 3D-Speaker models).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.enableDiarization,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { app.settingsRepository.setEnableDiarization(enabled) }
+                                }
+                            )
+                        }
+
+                        if (settings.enableDiarization) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Expected Speakers: ${if (settings.expectedSpeakers == 0) "Auto-detect" else "${settings.expectedSpeakers} speakers"}",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(0, 2, 3, 4, 5).forEach { count ->
+                                    FilterChip(
+                                        selected = settings.expectedSpeakers == count,
+                                        onClick = {
+                                            scope.launch { app.settingsRepository.setExpectedSpeakers(count) }
+                                        },
+                                        label = { Text(if (count == 0) "Auto" else "$count") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "behavior_card") {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Auto-Transcribe After Stopping",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Automatically start local transcription when you stop recording a meeting.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.autoTranscribeAfterRecording,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { app.settingsRepository.setAutoTranscribe(enabled) }
+                                }
+                            )
+                        }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                        Text(
+                            "CPU Threads for On-Device Inference: ${settings.numThreads}",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            "Lower values keep the phone cooler during multi-hour meeting transcription.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = settings.numThreads.toFloat(),
+                            onValueChange = { value ->
+                                scope.launch { app.settingsRepository.setNumThreads(value.toInt()) }
+                            },
+                            valueRange = 1f..8f,
+                            steps = 6
+                        )
+                    }
+                }
+            }
+
+            item(key = "about_card") {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "About & Open-Source Licenses",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "ScribeLocal v${BuildConfig.VERSION_NAME} • 100% On-Device. Zero telemetry. Audio and transcripts never leave your phone.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(onClick = { showLicensesDialog = true }) {
+                            Text("View Model & Library Attributions")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showLicensesDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicensesDialog = false },
+            title = { Text("Open-Source Attributions") },
+            text = {
+                Text(
+                    """
+                    • sherpa-onnx (Next-gen Kaldi) — Apache License 2.0
+                    • NVIDIA Parakeet TDT 0.6B v2 & v3 — CC-BY-4.0 (Attribution: NVIDIA Corporation)
+                    • OpenAI Whisper (Turbo, Small, Base) — MIT License
+                    • Moonshine Base English — MIT License
+                    • Silero VAD — MIT License
+                    • Pyannote Segmentation 3.0 — MIT License
+                    • 3D-Speaker ERes2Net — Apache License 2.0
+                    • Apache Commons Compress & OkHttp — Apache License 2.0
+                    """.trimIndent(),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showLicensesDialog = false }) { Text("Close") }
+            }
+        )
+    }
+}
