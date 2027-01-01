@@ -18,6 +18,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 data class AppSettings(
     val activeAsrModelId: String = ModelCatalog.DEFAULT_ASR_MODEL_ID,
     val transcriptionLanguage: String = "en", // "auto", "en", "hi", "te", "sa"
+    val enableLiveTranscript: Boolean = true,
     val enableDiarization: Boolean = true,
     val expectedSpeakers: Int = 0, // 0 = auto-detect
     val autoTranscribeAfterRecording: Boolean = true,
@@ -29,6 +30,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val ACTIVE_ASR_MODEL_ID = stringPreferencesKey("active_asr_model_id")
         val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
+        val ENABLE_LIVE_TRANSCRIPT = booleanPreferencesKey("enable_live_transcript")
         val ENABLE_DIARIZATION = booleanPreferencesKey("enable_diarization")
         val EXPECTED_SPEAKERS = intPreferencesKey("expected_speakers")
         val AUTO_TRANSCRIBE = booleanPreferencesKey("auto_transcribe")
@@ -40,6 +42,7 @@ class SettingsRepository(private val context: Context) {
         AppSettings(
             activeAsrModelId = prefs[Keys.ACTIVE_ASR_MODEL_ID] ?: ModelCatalog.DEFAULT_ASR_MODEL_ID,
             transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE] ?: "en",
+            enableLiveTranscript = prefs[Keys.ENABLE_LIVE_TRANSCRIPT] ?: true,
             enableDiarization = prefs[Keys.ENABLE_DIARIZATION] ?: true,
             expectedSpeakers = prefs[Keys.EXPECTED_SPEAKERS] ?: 0,
             autoTranscribeAfterRecording = prefs[Keys.AUTO_TRANSCRIBE] ?: true,
@@ -55,6 +58,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setTranscriptionLanguage(languageCode: String) {
         context.dataStore.edit { it[Keys.TRANSCRIPTION_LANGUAGE] = languageCode }
+    }
+
+    suspend fun setEnableLiveTranscript(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ENABLE_LIVE_TRANSCRIPT] = enabled }
     }
 
     suspend fun setEnableDiarization(enabled: Boolean) {

@@ -18,20 +18,33 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingManager
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import com.scribelocal.app.MainActivity
 import com.scribelocal.app.R
 import com.scribelocal.app.ScribeLocalApp
+import com.scribelocal.app.asr.LocalTranscriptionEngine
+import com.scribelocal.app.audio.LiveTranscriptLine
 import com.scribelocal.app.audio.RecordingPhase
 import com.scribelocal.app.audio.RecordingStateHolder
 import com.scribelocal.app.audio.RecordingUiState
 import com.scribelocal.app.audio.WavFileHelper
 import com.scribelocal.app.data.db.MeetingEntity
 import com.scribelocal.app.data.db.MeetingStatus
+import com.scribelocal.app.data.db.TranscriptSegmentEntity
+import com.scribelocal.app.data.models.ModelCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -42,16 +55,20 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 class RecordingService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var recordingJob: Job? = null
+    private var liveTranscriptionJob: Job? = null
+    private var liveAudioChannel: Channel<FloatArray>? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val isPaused = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
+    private val lineIdCounter = AtomicLong(1L)
 
     private var currentMeetingId: String? = null
     private var currentAudioFile: File? = null
@@ -71,19 +88,16 @@ class RecordingService : Service() {
             ACTION_PAUSE -> {
                 isPaused.set(true)
                 updateNotification("Recording paused")
-                RecordingStateHolder.update(
-                    RecordingStateHolder.state.value.copy(
-                        phase = RecordingPhase.PAUSED,
-                        amplitude = 0f
-                    )
-                )
+                RecordingStateHolder.transform {
+                    it.copy(phase = RecordingPhase.PAUSED, amplitude = 0f)
+                }
             }
             ACTION_RESUME -> {
                 isPaused.set(false)
                 updateNotification("Recording meeting…")
-                RecordingStateHolder.update(
-                    RecordingStateHolder.state.value.copy(phase = RecordingPhase.RECORDING)
-                )
+                RecordingStateHolder.transform {
+                    it.copy(phase = RecordingPhase.RECORDING)
+                }
             }
             ACTION_STOP -> stopRecordingAndSave()
         }
@@ -112,7 +126,7 @@ class RecordingService : Service() {
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScribeLocal::RecordingWakeLock")
-            .apply { acquire(6 * 60 * 60 * 1000L) } // Up to 6-hour safety timeout
+            .apply { acquire(6 * 60 * 60 * 1000L) }
 
         val meetingId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
@@ -125,6 +139,7 @@ class RecordingService : Service() {
         recordedBytes = 0L
         isPaused.set(false)
         isStopping.set(false)
+        lineIdCounter.set(1L)
 
         val defaultTitle = "Meeting " + SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(now))
         val app = application as ScribeLocalApp
@@ -147,9 +162,15 @@ class RecordingService : Service() {
                 phase = RecordingPhase.RECORDING,
                 meetingId = meetingId,
                 elapsedMs = 0L,
-                amplitude = 0f
+                amplitude = 0f,
+                liveStatus = "Initializing live transcript…",
+                liveLines = emptyList()
             )
         )
+
+        val channel = Channel<FloatArray>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        liveAudioChannel = channel
+        liveTranscriptionJob = startLiveTranscriptionLoop(app, channel)
 
         recordingJob = serviceScope.launch {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -188,20 +209,23 @@ class RecordingService : Service() {
                             raf.write(buffer, 0, read)
                             recordedBytes += read
 
+                            val floatChunk = pcm16ToFloats(buffer, read)
+                            channel.trySend(floatChunk)
+
                             val elapsedMs = (recordedBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
                             val nowMs = System.currentTimeMillis()
 
                             if (nowMs - lastUiUpdate >= 80) {
                                 lastUiUpdate = nowMs
-                                val amp = computeRmsAmplitude(buffer, read)
-                                RecordingStateHolder.update(
-                                    RecordingUiState(
+                                val amp = computeRmsAmplitude(floatChunk)
+                                RecordingStateHolder.transform {
+                                    it.copy(
                                         phase = RecordingPhase.RECORDING,
                                         meetingId = meetingId,
                                         elapsedMs = elapsedMs,
                                         amplitude = amp
                                     )
-                                )
+                                }
                             }
 
                             if (nowMs - lastNotifUpdate >= 1000) {
@@ -222,8 +246,281 @@ class RecordingService : Service() {
                     runCatching { audioRecord.stop() }
                     runCatching { audioRecord.release() }
                     WavFileHelper.writeHeader(raf, recordedBytes)
+                    channel.close()
                 }
             }
+        }
+    }
+
+    private fun startLiveTranscriptionLoop(
+        app: ScribeLocalApp,
+        channel: Channel<FloatArray>
+    ): Job = serviceScope.launch(Dispatchers.Default) {
+        val settings = app.settingsRepository.getSettings()
+        if (!settings.enableLiveTranscript) {
+            RecordingStateHolder.transform { it.copy(liveStatus = "Live transcript off (Settings)") }
+            for (ignored in channel) { /* drain */ }
+            return@launch
+        }
+
+        val spec = ModelCatalog.findById(settings.activeAsrModelId)
+        if (spec == null || !app.modelManager.isInstalled(spec.id)) {
+            RecordingStateHolder.transform {
+                it.copy(liveStatus = "Download a model in Models tab for live transcript")
+            }
+            for (ignored in channel) { /* drain */ }
+            return@launch
+        }
+
+        val effectiveLang = if (spec.supportsLanguageSelection) settings.transcriptionLanguage else "en"
+        RecordingStateHolder.transform { it.copy(liveStatus = "Loading ${spec.name}…") }
+
+        var recognizer: OfflineRecognizer? = null
+        var vad: Vad? = null
+        var spkExtractor: SpeakerEmbeddingExtractor? = null
+        var spkManager: SpeakerEmbeddingManager? = null
+
+        try {
+            val engine = LocalTranscriptionEngine(app.modelManager)
+            recognizer = engine.buildOfflineRecognizer(
+                spec = spec,
+                languageCode = effectiveLang,
+                numThreads = settings.numThreads.coerceIn(1, 4)
+            )
+
+            val vadPath = app.modelManager.resolveVadModelPath()
+            if (vadPath != null) {
+                val silero = SileroVadModelConfig(
+                    model = vadPath,
+                    threshold = 0.30f,
+                    minSilenceDuration = 0.45f,
+                    minSpeechDuration = 0.20f,
+                    windowSize = 512,
+                    maxSpeechDuration = 10.0f
+                )
+                val vadCfg = VadModelConfig(
+                    sileroVadModelConfig = silero,
+                    sampleRate = WavFileHelper.SAMPLE_RATE,
+                    numThreads = 1,
+                    provider = "cpu",
+                    debug = false
+                )
+                vad = Vad(null, vadCfg)
+            }
+
+            if (settings.enableDiarization) {
+                val embPath = app.modelManager.resolveDiarizationEmbeddingPath()
+                if (embPath != null) {
+                    runCatching {
+                        val ext = SpeakerEmbeddingExtractor(
+                            null,
+                            SpeakerEmbeddingExtractorConfig(
+                                model = embPath,
+                                numThreads = 2,
+                                debug = false,
+                                provider = "cpu"
+                            )
+                        )
+                        spkExtractor = ext
+                        spkManager = SpeakerEmbeddingManager(ext.dim())
+                    }
+                }
+            }
+
+            val spkTag = if (spkExtractor != null) " + Live Speakers" else ""
+            RecordingStateHolder.transform { it.copy(liveStatus = "Live • ${spec.name}$spkTag") }
+
+            var lastSpeakerIdx = -1
+            val identifySpeaker: (FloatArray) -> Int = { samples ->
+                val ext = spkExtractor
+                val mgr = spkManager
+                if (ext == null || mgr == null) {
+                    -1
+                } else {
+                    val assigned = identifyLiveSpeaker(
+                        extractor = ext,
+                        manager = mgr,
+                        samples = samples,
+                        expectedSpeakers = settings.expectedSpeakers,
+                        fallbackSpeaker = lastSpeakerIdx
+                    )
+                    if (assigned >= 0) lastSpeakerIdx = assigned
+                    assigned
+                }
+            }
+
+            if (vad != null) {
+                runVadLiveLoop(channel, vad, recognizer, identifySpeaker)
+            } else {
+                runFixedWindowLiveLoop(channel, recognizer, identifySpeaker)
+            }
+        } catch (e: Exception) {
+            RecordingStateHolder.transform {
+                it.copy(liveStatus = "Live transcript paused: ${e.message ?: "error"}")
+            }
+        } finally {
+            runCatching { spkManager?.release() }
+            runCatching { spkExtractor?.release() }
+            runCatching { vad?.release() }
+            runCatching { recognizer?.release() }
+        }
+    }
+
+    private fun identifyLiveSpeaker(
+        extractor: SpeakerEmbeddingExtractor,
+        manager: SpeakerEmbeddingManager,
+        samples: FloatArray,
+        expectedSpeakers: Int,
+        fallbackSpeaker: Int
+    ): Int {
+        val stream = extractor.createStream()
+        return try {
+            stream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
+            stream.inputFinished()
+            if (!extractor.isReady(stream)) return fallbackSpeaker
+            val emb = extractor.compute(stream)
+            if (emb.isEmpty()) return fallbackSpeaker
+
+            val matched = manager.search(emb, 0.50f)
+            if (matched.isNotEmpty()) {
+                matched.toIntOrNull() ?: fallbackSpeaker
+            } else if (samples.size >= WavFileHelper.SAMPLE_RATE) {
+                // Only enroll a new speaker from >= 1.0s of speech so short interjections don't create phantom speakers
+                val nextIdx = manager.numSpeakers()
+                if (expectedSpeakers <= 0 || nextIdx < expectedSpeakers) {
+                    manager.add(nextIdx.toString(), emb)
+                    nextIdx
+                } else {
+                    manager.search(emb, 0.0f).toIntOrNull() ?: 0
+                }
+            } else if (fallbackSpeaker >= 0) {
+                fallbackSpeaker
+            } else {
+                manager.add("0", emb)
+                0
+            }
+        } catch (_: Exception) {
+            fallbackSpeaker
+        } finally {
+            stream.release()
+        }
+    }
+
+    private suspend fun runVadLiveLoop(
+        channel: Channel<FloatArray>,
+        vad: Vad,
+        recognizer: OfflineRecognizer,
+        identifySpeaker: (FloatArray) -> Int
+    ) {
+        val windowSize = 512
+        val residual = FloatArray(windowSize)
+        var residualLen = 0
+
+        for (chunk in channel) {
+            var offset = 0
+            while (offset < chunk.size) {
+                val toCopy = minOf(windowSize - residualLen, chunk.size - offset)
+                System.arraycopy(chunk, offset, residual, residualLen, toCopy)
+                residualLen += toCopy
+                offset += toCopy
+
+                if (residualLen == windowSize) {
+                    vad.acceptWaveform(residual)
+                    residualLen = 0
+                    drainVadSegments(vad, recognizer, identifySpeaker)
+                }
+            }
+        }
+
+        if (residualLen > 0) {
+            vad.acceptWaveform(residual.copyOf(residualLen))
+        }
+        vad.flush()
+        drainVadSegments(vad, recognizer, identifySpeaker)
+    }
+
+    private fun drainVadSegments(
+        vad: Vad,
+        recognizer: OfflineRecognizer,
+        identifySpeaker: (FloatArray) -> Int
+    ) {
+        while (!vad.empty()) {
+            val seg = vad.front()
+            vad.pop()
+            val startMs = (seg.start * 1000L) / WavFileHelper.SAMPLE_RATE
+            val endMs = ((seg.start + seg.samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
+            decodeAndPublish(recognizer, seg.samples, startMs, endMs, identifySpeaker)
+        }
+    }
+
+    private suspend fun runFixedWindowLiveLoop(
+        channel: Channel<FloatArray>,
+        recognizer: OfflineRecognizer,
+        identifySpeaker: (FloatArray) -> Int
+    ) {
+        // Fallback when Silero VAD isn't downloaded yet: 5-second windows
+        val targetSamples = 5 * WavFileHelper.SAMPLE_RATE
+        val acc = FloatArray(targetSamples)
+        var accLen = 0
+        var totalSamplesSeen = 0L
+
+        for (chunk in channel) {
+            var offset = 0
+            while (offset < chunk.size) {
+                val toCopy = minOf(targetSamples - accLen, chunk.size - offset)
+                System.arraycopy(chunk, offset, acc, accLen, toCopy)
+                accLen += toCopy
+                offset += toCopy
+
+                if (accLen == targetSamples) {
+                    val startMs = (totalSamplesSeen * 1000L) / WavFileHelper.SAMPLE_RATE
+                    val endMs = ((totalSamplesSeen + accLen) * 1000L) / WavFileHelper.SAMPLE_RATE
+                    totalSamplesSeen += accLen
+                    if (computeRmsAmplitude(acc) > 0.02f) {
+                        decodeAndPublish(recognizer, acc.copyOf(), startMs, endMs, identifySpeaker)
+                    }
+                    accLen = 0
+                }
+            }
+        }
+
+        if (accLen > WavFileHelper.SAMPLE_RATE / 2) {
+            val tail = acc.copyOf(accLen)
+            val startMs = (totalSamplesSeen * 1000L) / WavFileHelper.SAMPLE_RATE
+            val endMs = ((totalSamplesSeen + accLen) * 1000L) / WavFileHelper.SAMPLE_RATE
+            if (computeRmsAmplitude(tail) > 0.02f) {
+                decodeAndPublish(recognizer, tail, startMs, endMs, identifySpeaker)
+            }
+        }
+    }
+
+    private fun decodeAndPublish(
+        recognizer: OfflineRecognizer,
+        samples: FloatArray,
+        startMs: Long,
+        endMs: Long,
+        identifySpeaker: (FloatArray) -> Int
+    ) {
+        val stream = recognizer.createStream()
+        try {
+            stream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
+            recognizer.decode(stream)
+            val text = recognizer.getResult(stream).text.trim()
+            if (text.isNotEmpty()) {
+                val speakerIdx = identifySpeaker(samples)
+                val line = LiveTranscriptLine(
+                    id = lineIdCounter.getAndIncrement(),
+                    startMs = startMs,
+                    endMs = endMs,
+                    text = text,
+                    speakerIndex = speakerIdx
+                )
+                RecordingStateHolder.transform { state ->
+                    state.copy(liveLines = state.liveLines + line)
+                }
+            }
+        } finally {
+            stream.release()
         }
     }
 
@@ -234,10 +531,18 @@ class RecordingService : Service() {
 
         serviceScope.launch {
             recordingJob?.join()
+            // Wait for live recognizer to flush final phrase and release native memory cleanly
+            liveTranscriptionJob?.join()
+
             val durationMs = (recordedBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
+            val capturedLines = RecordingStateHolder.state.value.liveLines
 
             if (meetingId != null) {
                 val existing = app.database.meetingDao().getMeeting(meetingId)
+                val settings = app.settingsRepository.getSettings()
+                val activeSpec = ModelCatalog.findById(settings.activeAsrModelId)
+                val activeModelReady = app.modelManager.isInstalled(settings.activeAsrModelId)
+
                 if (existing != null) {
                     app.database.meetingDao().upsertMeeting(
                         existing.copy(
@@ -247,9 +552,36 @@ class RecordingService : Service() {
                     )
                 }
 
-                val settings = app.settingsRepository.getSettings()
-                val activeModelReady = app.modelManager.isInstalled(settings.activeAsrModelId)
-                if (settings.autoTranscribeAfterRecording && activeModelReady && durationMs >= 1000L) {
+                // Persist live transcript immediately so the user sees it right away
+                if (capturedLines.isNotEmpty()) {
+                    val liveEntities = capturedLines.map { line ->
+                        TranscriptSegmentEntity(
+                            meetingId = meetingId,
+                            speakerIndex = line.speakerIndex,
+                            startMs = line.startMs,
+                            endMs = line.endMs,
+                            text = line.text
+                        )
+                    }
+                    val uniqueSpeakers = liveEntities.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
+                    val snippet = liveEntities.take(2).joinToString(" ") { it.text }.take(180)
+                    app.database.meetingDao().replaceTranscript(
+                        meetingId = meetingId,
+                        segments = liveEntities,
+                        modelUsed = activeSpec?.name ?: settings.activeAsrModelId,
+                        languageUsed = settings.transcriptionLanguage,
+                        speakerCount = uniqueSpeakers,
+                        snippet = snippet
+                    )
+                }
+
+                // Run full post-meeting polish pass (Pyannote + 3D-Speaker global clustering) when enabled
+                val shouldRunPostPass = settings.autoTranscribeAfterRecording &&
+                    activeModelReady &&
+                    durationMs >= 1000L &&
+                    ((settings.enableDiarization && app.modelManager.isDiarizationReady()) || capturedLines.isEmpty())
+
+                if (shouldRunPostPass) {
                     TranscriptionService.start(applicationContext, meetingId)
                 }
             }
@@ -262,6 +594,7 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
+        liveAudioChannel?.close()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
@@ -274,17 +607,23 @@ class RecordingService : Service() {
         wakeLock = null
     }
 
-    private fun computeRmsAmplitude(pcmBytes: ByteArray, length: Int): Float {
-        if (length < 2) return 0f
-        var sumSq = 0.0
+    private fun pcm16ToFloats(pcmBytes: ByteArray, length: Int): FloatArray {
         val samples = length / 2
+        val out = FloatArray(samples)
         for (i in 0 until samples) {
             val lo = pcmBytes[i * 2].toInt() and 0xFF
             val hi = pcmBytes[i * 2 + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
-            sumSq += sample * sample
+            val sample = ((hi shl 8) or lo).toShort()
+            out[i] = sample / 32768.0f
         }
-        val rms = sqrt(sumSq / samples)
+        return out
+    }
+
+    private fun computeRmsAmplitude(samples: FloatArray): Float {
+        if (samples.isEmpty()) return 0f
+        var sumSq = 0.0
+        for (s in samples) sumSq += s * s
+        val rms = sqrt(sumSq / samples.size)
         return (rms * 4.0).toFloat().coerceIn(0f, 1f)
     }
 

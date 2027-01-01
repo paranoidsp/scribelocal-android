@@ -17,17 +17,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -40,15 +44,18 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +103,13 @@ fun MeetingsScreen(
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = null)
 
     var searchQuery by remember { mutableStateOf("") }
+    var expandLiveTranscript by remember { mutableStateOf(false) }
+
+    LaunchedEffect(recordingState.phase) {
+        if (recordingState.phase == RecordingPhase.IDLE) {
+            expandLiveTranscript = false
+        }
+    }
 
     val activeModelInstalled = settings?.let {
         modelStates[it.activeAsrModelId] is ModelInstallState.Installed
@@ -163,121 +177,142 @@ fun MeetingsScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (recordingState.phase != RecordingPhase.IDLE) {
-                item(key = "active_recording") {
-                    ActiveRecordingCard(
-                        state = recordingState,
-                        onPause = { RecordingService.pause(context) },
-                        onResume = { RecordingService.resume(context) },
-                        onStop = { RecordingService.stop(context) }
-                    )
-                }
+        if (recordingState.phase != RecordingPhase.IDLE && expandLiveTranscript) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp)
+            ) {
+                ActiveRecordingCard(
+                    state = recordingState,
+                    expanded = true,
+                    onToggleExpand = { expandLiveTranscript = false },
+                    onPause = { RecordingService.pause(context) },
+                    onResume = { RecordingService.resume(context) },
+                    onStop = { RecordingService.stop(context) },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (recordingState.phase != RecordingPhase.IDLE) {
+                    item(key = "active_recording") {
+                        ActiveRecordingCard(
+                            state = recordingState,
+                            expanded = false,
+                            onToggleExpand = { expandLiveTranscript = true },
+                            onPause = { RecordingService.pause(context) },
+                            onResume = { RecordingService.resume(context) },
+                            onStop = { RecordingService.stop(context) }
+                        )
+                    }
+                }
 
-            if (settings != null && !activeModelInstalled) {
-                item(key = "setup_banner") {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        ),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text(
-                                "Download an On-Device Model",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "You can record right now, and download Parakeet (English), Whisper (Hindi/Telugu/Sanskrit/English), and Speaker Diarization models in the Models tab.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Button(onClick = onOpenModelsTab) {
-                                Text("Open Models")
+                if (settings != null && !activeModelInstalled) {
+                    item(key = "setup_banner") {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                            ),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text(
+                                    "Download an On-Device Model",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "You can record right now, and download Parakeet (English), Whisper (Hindi/Telugu/Sanskrit/English), and Speaker Diarization models in the Models tab.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Button(onClick = onOpenModelsTab) {
+                                    Text("Open Models")
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if (meetings.isNotEmpty()) {
-                item(key = "search_bar") {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("Search meetings…") },
-                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                }
-            }
-
-            if (filteredMeetings.isEmpty()) {
-                item(key = "empty_state") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 64.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                Icons.Default.GraphicEq,
-                                contentDescription = null,
-                                modifier = Modifier.size(56.dp),
-                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                "No meetings recorded yet",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Tap Record Meeting to capture long in-person meetings in the background.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                if (meetings.isNotEmpty()) {
+                    item(key = "search_bar") {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Search meetings…") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
                     }
                 }
-            } else {
-                items(filteredMeetings, key = { it.id }) { meeting ->
-                    MeetingCard(
-                        meeting = meeting,
-                        onClick = {
-                            if (meeting.status != MeetingStatus.RECORDING) {
-                                onOpenMeeting(meeting.id)
-                            }
-                        },
-                        onTranscribe = {
-                            if (activeModelInstalled) {
-                                TranscriptionService.start(context, meeting.id)
-                            } else {
-                                onOpenModelsTab()
-                            }
-                        },
-                        onDelete = {
-                            scope.launch(Dispatchers.IO) {
-                                File(meeting.audioPath).delete()
-                                app.database.meetingDao().deleteMeeting(meeting.id)
+
+                if (filteredMeetings.isEmpty()) {
+                    item(key = "empty_state") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 64.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(56.dp),
+                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    "No meetings recorded yet",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Tap Record Meeting to capture long in-person meetings in the background.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
-                    )
+                    }
+                } else {
+                    items(filteredMeetings, key = { it.id }) { meeting ->
+                        MeetingCard(
+                            meeting = meeting,
+                            onClick = {
+                                if (meeting.status != MeetingStatus.RECORDING) {
+                                    onOpenMeeting(meeting.id)
+                                }
+                            },
+                            onTranscribe = {
+                                if (activeModelInstalled) {
+                                    TranscriptionService.start(context, meeting.id)
+                                } else {
+                                    onOpenModelsTab()
+                                }
+                            },
+                            onDelete = {
+                                scope.launch(Dispatchers.IO) {
+                                    File(meeting.audioPath).delete()
+                                    app.database.meetingDao().deleteMeeting(meeting.id)
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -287,17 +322,28 @@ fun MeetingsScreen(
 @Composable
 private fun ActiveRecordingCard(
     state: RecordingUiState,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isPaused = state.phase == RecordingPhase.PAUSED
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(state.liveLines.size) {
+        if (state.liveLines.isNotEmpty()) {
+            listState.animateScrollToItem(state.liveLines.lastIndex)
+        }
+    }
+
     Card(
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
         ),
         shape = RoundedCornerShape(20.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .animateContentSize()
     ) {
@@ -307,7 +353,7 @@ private fun ActiveRecordingCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Box(
                         modifier = Modifier
                             .size(12.dp)
@@ -316,7 +362,7 @@ private fun ActiveRecordingCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isPaused) "Recording Paused" else "Recording in Background",
+                        text = if (isPaused) "Recording Paused" else "Recording Live",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -326,9 +372,15 @@ private fun ActiveRecordingCard(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
+                IconButton(onClick = onToggleExpand) {
+                    Icon(
+                        if (expanded) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                        contentDescription = if (expanded) "Collapse live view" else "Expand live view"
+                    )
+                }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             LinearProgressIndicator(
                 progress = { state.amplitude.coerceIn(0.05f, 1f) },
                 modifier = Modifier
@@ -336,6 +388,85 @@ private fun ActiveRecordingCard(
                     .height(6.dp)
                     .clip(RoundedCornerShape(4.dp))
             )
+
+            Spacer(Modifier.height(12.dp))
+
+            // Live On-Screen Transcript Box
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = if (expanded) {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 140.dp, max = 260.dp)
+                }
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = state.liveStatus.ifBlank { "Live Transcript" },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+
+                    if (state.liveLines.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = expanded)
+                                .padding(vertical = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "Speak naturally — live captions appear here after each phrase.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(state.liveLines, key = { it.id }) { line ->
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (line.speakerIndex >= 0) {
+                                            val spkColor = com.scribelocal.app.ui.theme.speakerColor(line.speakerIndex)
+                                            Text(
+                                                text = "Speaker ${line.speakerIndex + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = spkColor
+                                            )
+                                        }
+                                        Text(
+                                            text = RecordingService.formatDuration(line.startMs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = line.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(12.dp))
 
             Row(

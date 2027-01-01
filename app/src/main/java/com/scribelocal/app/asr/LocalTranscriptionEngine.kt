@@ -54,13 +54,13 @@ private data class RawTranscriptPiece(
 
 class LocalTranscriptionEngine(private val modelManager: ModelManager) {
 
-    fun transcribeAndDiarize(
+    suspend fun transcribeAndDiarize(
         meetingId: String,
         audioFile: File,
         settings: AppSettings,
         overrideModelId: String? = null,
         overrideLanguage: String? = null,
-        onProgress: (percent: Int, stage: String) -> Unit
+        onProgress: suspend (percent: Int, stage: String) -> Unit
     ): TranscriptionOutput {
         if (!audioFile.exists() || audioFile.length() <= WavFileHelper.HEADER_SIZE) {
             throw IllegalStateException("Audio file is missing or empty.")
@@ -119,7 +119,9 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
 
         val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
             onProgress(72, "Separating speakers (diarization)…")
-            runSpeakerDiarization(audioFile, settings, onProgress)
+            runSpeakerDiarization(audioFile, settings) { pct, stage ->
+                kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
+            }
         } else {
             emptyList()
         }
@@ -128,7 +130,6 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         val aligned = alignAndMerge(meetingId, rawPieces, diarizationTurns)
         val uniqueSpeakers = aligned.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
 
-        onProgress(100, "Completed")
         return TranscriptionOutput(
             segments = aligned,
             speakerCount = uniqueSpeakers,
@@ -140,9 +141,16 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
     private fun extractSpeechChunks(audioFile: File, numThreads: Int): List<RawSpeechChunk> {
         val vadPath = modelManager.resolveVadModelPath()
         if (vadPath != null) {
-            return extractSpeechChunksWithSileroVad(audioFile, vadPath, numThreads)
+            val vadChunks = runCatching {
+                extractSpeechChunksWithSileroVad(audioFile, vadPath, numThreads)
+            }.getOrDefault(emptyList())
+            if (vadChunks.isNotEmpty()) return vadChunks
         }
-        // Fallback: fixed 20-second slices if Silero VAD isn't downloaded yet
+        // Fallback: fixed 20-second slices when Silero VAD isn't downloaded or misses quiet room audio
+        return extractFixedWindowChunks(audioFile)
+    }
+
+    private fun extractFixedWindowChunks(audioFile: File): List<RawSpeechChunk> {
         val totalSamples = WavFileHelper.getTotalSamples(audioFile)
         val sliceSamples = 20 * WavFileHelper.SAMPLE_RATE
         val chunks = mutableListOf<RawSpeechChunk>()
@@ -166,9 +174,9 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
     ): List<RawSpeechChunk> {
         val sileroConfig = SileroVadModelConfig(
             model = vadModelPath,
-            threshold = 0.45f,
+            threshold = 0.30f,
             minSilenceDuration = 0.5f,
-            minSpeechDuration = 0.25f,
+            minSpeechDuration = 0.20f,
             windowSize = 512,
             maxSpeechDuration = 22.0f
         )
@@ -208,7 +216,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         return chunks
     }
 
-    private fun buildOfflineRecognizer(
+    internal fun buildOfflineRecognizer(
         spec: ModelSpec,
         languageCode: String,
         numThreads: Int
@@ -259,8 +267,9 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
             }
         }
 
+        val featDim = if (spec.architecture == AsrArchitecture.NEMO_TRANSDUCER) 128 else 80
         val recognizerConfig = OfflineRecognizerConfig().apply {
-            featConfig = FeatureConfig(sampleRate = WavFileHelper.SAMPLE_RATE, featureDim = 80)
+            featConfig = FeatureConfig(sampleRate = WavFileHelper.SAMPLE_RATE, featureDim = featDim)
             this.modelConfig = modelConfig
             decodingMethod = "greedy_search"
         }

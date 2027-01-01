@@ -106,14 +106,12 @@ class TranscriptionService : Service() {
                             overrideLanguage = req.overrideLanguage
                         ) { percent, stage ->
                             updateNotification(stage, percent)
-                            serviceScope.launch {
-                                dao.updateProgress(
-                                    meetingId = req.meetingId,
-                                    status = MeetingStatus.TRANSCRIBING,
-                                    progressPercent = percent,
-                                    stage = stage
-                                )
-                            }
+                            dao.updateProgress(
+                                meetingId = req.meetingId,
+                                status = MeetingStatus.TRANSCRIBING,
+                                progressPercent = percent,
+                                stage = stage
+                            )
                         }
 
                         val snippet = output.segments

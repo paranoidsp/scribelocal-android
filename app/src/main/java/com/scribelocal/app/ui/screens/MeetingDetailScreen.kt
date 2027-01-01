@@ -276,10 +276,10 @@ fun MeetingDetailScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            if (meeting?.status == MeetingStatus.FAILED) {
-                                meeting?.errorMessage ?: "Transcription failed"
-                            } else {
-                                "No transcript yet"
+                            when (meeting?.status) {
+                                MeetingStatus.FAILED -> meeting?.errorMessage ?: "Transcription failed"
+                                MeetingStatus.COMPLETED -> "No speech was detected in this recording."
+                                else -> "No transcript yet"
                             },
                             style = MaterialTheme.typography.titleMedium
                         )
