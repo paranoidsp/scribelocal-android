@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -191,6 +192,7 @@ fun MeetingDetailScreen(
     var showRenameTitle by remember { mutableStateOf(false) }
     var editingSpeakerIndex by remember { mutableStateOf<Int?>(null) }
     var showRetranscribeDialog by remember { mutableStateOf(false) }
+    var showFixSpeakersDialog by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
     var showStatsExpanded by remember { mutableStateOf(true) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -444,11 +446,30 @@ fun MeetingDetailScreen(
                     }
 
                     item(key = "hint") {
-                        Text(
-                            "Tap a speaker name to rename them. Tap a message to jump audio to that timestamp.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Tap a speaker to rename. Tap text to jump audio.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            val detectedSpeakers = segments.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
+                            AssistChip(
+                                onClick = { showFixSpeakersDialog = true },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = {
+                                    Text(
+                                        if (detectedSpeakers > 0) "$detectedSpeakers spk • Fix" else "Fix Speakers"
+                                    )
+                                }
+                            )
+                        }
                     }
                     items(segments, key = { it.id }) { seg ->
                         TranscriptSegmentCard(
@@ -609,6 +630,65 @@ fun MeetingDetailScreen(
         )
     }
 
+    if (showFixSpeakersDialog && meeting != null) {
+        val detectedSpeakers = segments.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
+        var chosenSpeakers by remember {
+            mutableIntStateOf(if (detectedSpeakers in 1..6) detectedSpeakers else 2)
+        }
+        val diarizationReady = app.modelManager.isDiarizationReady()
+        AlertDialog(
+            onDismissRequest = { showFixSpeakersDialog = false },
+            title = { Text("Fix Speaker Count & Re-Diarize") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (!diarizationReady) {
+                        Text(
+                            "Speaker diarization models are still downloading in the background. Try again once Pyannote + 3D-Speaker finish.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            "Choose the actual number of speakers in this recording. ScribeLocal will re-cluster voices to fit that exact count.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            listOf(0, 1, 2, 3, 4, 5, 6).forEach { count ->
+                                FilterChip(
+                                    selected = chosenSpeakers == count,
+                                    onClick = { chosenSpeakers = count },
+                                    label = { Text(if (count == 0) "Auto" else "$count") }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (diarizationReady) {
+                    TextButton(onClick = {
+                        val modelId = currentRun?.modelId?.takeIf { app.modelManager.isInstalled(it) }
+                            ?: settings?.activeAsrModelId
+                        TranscriptionService.start(
+                            context = context,
+                            meetingId = meetingId,
+                            overrideModelId = modelId,
+                            overrideLanguage = currentRun?.languageRequested ?: settings?.transcriptionLanguage,
+                            overrideExpectedSpeakers = chosenSpeakers
+                        )
+                        showFixSpeakersDialog = false
+                    }) { Text("Re-Diarize") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFixSpeakersDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showRetranscribeDialog) {
         val installedAsr = ModelCatalog.asrModels().filter {
             modelStates[it.id] is ModelInstallState.Installed
@@ -620,6 +700,7 @@ fun MeetingDetailScreen(
             )
         }
         var selectedLang by remember { mutableStateOf(settings?.transcriptionLanguage ?: "en") }
+        var selectedSpeakers by remember { mutableIntStateOf(settings?.expectedSpeakers ?: 0) }
 
         AlertDialog(
             onDismissRequest = { showRetranscribeDialog = false },
@@ -664,6 +745,21 @@ fun MeetingDetailScreen(
                                 }
                             }
                         }
+
+                        Spacer(Modifier.height(6.dp))
+                        Text("Expected Speakers", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            listOf(0, 1, 2, 3, 4, 5, 6).forEach { count ->
+                                FilterChip(
+                                    selected = selectedSpeakers == count,
+                                    onClick = { selectedSpeakers = count },
+                                    label = { Text(if (count == 0) "Auto" else "$count") }
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -674,7 +770,8 @@ fun MeetingDetailScreen(
                             context = context,
                             meetingId = meetingId,
                             overrideModelId = selectedModelId,
-                            overrideLanguage = selectedLang
+                            overrideLanguage = selectedLang,
+                            overrideExpectedSpeakers = selectedSpeakers
                         )
                         showRetranscribeDialog = false
                     }) { Text("Start") }

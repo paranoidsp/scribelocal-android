@@ -413,6 +413,9 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.5.1
+                        • Added "Fix Speakers" button on Meeting Detail and Expected Speakers picker in Re-transcribe so you can correct the speaker count and re-diarize any meeting to fit the exact number of speakers.
+
                         v1.5.0
                         • Automatic background model downloads based on detected device RAM and selected language—no setup prompts required.
                         • Added Device Memory profile in Settings (Auto / Compact / Balanced / High-Memory) so defaults adapt to phone RAM and can be overridden anytime.

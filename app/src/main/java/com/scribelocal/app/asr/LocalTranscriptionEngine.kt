@@ -74,6 +74,7 @@ class LocalTranscriptionEngine(
         settings: AppSettings,
         overrideModelId: String? = null,
         overrideLanguage: String? = null,
+        overrideExpectedSpeakers: Int? = null,
         shouldYield: () -> Boolean = { false },
         onProgress: suspend (percent: Int, stage: String) -> Unit
     ): TranscriptionOutput {
@@ -100,11 +101,20 @@ class LocalTranscriptionEngine(
 
         if (shouldYield()) throw TranscriptionYieldedException()
 
+        val effectiveSettings = if (overrideExpectedSpeakers != null) {
+            settings.copy(
+                enableDiarization = true,
+                expectedSpeakers = overrideExpectedSpeakers.coerceIn(0, 10)
+            )
+        } else {
+            settings
+        }
+
         var diarizationMs = 0L
-        val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
+        val diarizationTurns = if (effectiveSettings.enableDiarization && modelManager.isDiarizationReady()) {
             onProgress(5, "Separating speakers (diarization)…")
             val diarStart = System.currentTimeMillis()
-            val turns = runSpeakerDiarization(audioPath, settings, shouldYield) { pct, stage ->
+            val turns = runSpeakerDiarization(audioPath, effectiveSettings, shouldYield) { pct, stage ->
                 kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
             }
             diarizationMs = System.currentTimeMillis() - diarStart

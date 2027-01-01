@@ -36,7 +36,8 @@ class TranscriptionService : Service() {
     private data class TranscriptionJobRequest(
         val meetingId: String,
         val overrideModelId: String?,
-        val overrideLanguage: String?
+        val overrideLanguage: String?,
+        val overrideExpectedSpeakers: Int? = null
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -56,7 +57,9 @@ class TranscriptionService : Service() {
         if (meetingId != null) {
             val overrideModel = intent.getStringExtra(EXTRA_MODEL_ID)
             val overrideLang = intent.getStringExtra(EXTRA_LANGUAGE)
-            queue.add(TranscriptionJobRequest(meetingId, overrideModel, overrideLang))
+            val rawSpeakers = intent.getIntExtra(EXTRA_EXPECTED_SPEAKERS, -1)
+            val overrideSpeakers = if (rawSpeakers >= 0) rawSpeakers else null
+            queue.add(TranscriptionJobRequest(meetingId, overrideModel, overrideLang, overrideSpeakers))
             promoteToForeground("Preparing local transcription…", 0)
             processNext()
         }
@@ -124,6 +127,7 @@ class TranscriptionService : Service() {
                             settings = settings,
                             overrideModelId = req.overrideModelId,
                             overrideLanguage = req.overrideLanguage,
+                            overrideExpectedSpeakers = req.overrideExpectedSpeakers,
                             shouldYield = { RecordingStateHolder.state.value.phase != RecordingPhase.IDLE }
                         ) { percent, stage ->
                             updateNotification(stage, percent)
@@ -240,17 +244,20 @@ class TranscriptionService : Service() {
         private const val EXTRA_MEETING_ID = "meeting_id"
         private const val EXTRA_MODEL_ID = "model_id"
         private const val EXTRA_LANGUAGE = "language"
+        private const val EXTRA_EXPECTED_SPEAKERS = "expected_speakers"
 
         fun start(
             context: Context,
             meetingId: String,
             overrideModelId: String? = null,
-            overrideLanguage: String? = null
+            overrideLanguage: String? = null,
+            overrideExpectedSpeakers: Int? = null
         ) {
             val intent = Intent(context, TranscriptionService::class.java).apply {
                 putExtra(EXTRA_MEETING_ID, meetingId)
                 if (overrideModelId != null) putExtra(EXTRA_MODEL_ID, overrideModelId)
                 if (overrideLanguage != null) putExtra(EXTRA_LANGUAGE, overrideLanguage)
+                if (overrideExpectedSpeakers != null) putExtra(EXTRA_EXPECTED_SPEAKERS, overrideExpectedSpeakers)
             }
             ContextCompat.startForegroundService(context, intent)
         }
