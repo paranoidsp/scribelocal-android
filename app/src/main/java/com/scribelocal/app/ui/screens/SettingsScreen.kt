@@ -117,22 +117,102 @@ fun SettingsScreen() {
                         )
                         Spacer(Modifier.height(8.dp))
                         ModelCatalog.supportedLanguages.forEach { lang ->
+                            val selectLanguage = {
+                                scope.launch {
+                                    app.settingsRepository.setTranscriptionLanguage(lang.code)
+                                    val tier = settings.effectiveMemoryTier
+                                    val currentActive = ModelCatalog.findById(settings.activeAsrModelId)
+                                    if (lang.code != "en" && currentActive?.supportsLanguageSelection != true) {
+                                        app.settingsRepository.setActiveAsrModel(
+                                            ModelCatalog.defaultActiveModelIdForLanguage(lang.code, tier)
+                                        )
+                                    }
+                                    app.modelManager.ensureRecommendedModelsForLanguage(lang.code, tier)
+                                }
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        scope.launch { app.settingsRepository.setTranscriptionLanguage(lang.code) }
-                                    }
+                                    .clickable { selectLanguage() }
                             ) {
                                 RadioButton(
                                     selected = settings.transcriptionLanguage == lang.code,
-                                    onClick = {
-                                        scope.launch { app.settingsRepository.setTranscriptionLanguage(lang.code) }
-                                    }
+                                    onClick = { selectLanguage() }
                                 )
                                 Text("${lang.displayName} (${lang.nativeName})")
                             }
+                        }
+                    }
+                }
+            }
+
+            item(key = "memory_profile_card") {
+                val ramGb = app.settingsRepository.detectedTotalRamBytes / (1024.0 * 1024.0 * 1024.0)
+                val detectedTier = app.settingsRepository.detectedMemoryTier
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Device Memory & Default Models",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            String.format(
+                                java.util.Locale.US,
+                                "Detected %.1f GB RAM (%s). Automatically picks and downloads the best models for your device.",
+                                ramGb,
+                                detectedTier.label
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val profiles = listOf(
+                            "auto" to "Auto",
+                            "low" to "Compact",
+                            "standard" to "Balanced",
+                            "high" to "High-Mem"
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            profiles.forEach { (key, label) ->
+                                FilterChip(
+                                    selected = settings.memoryProfile == key,
+                                    onClick = {
+                                        scope.launch {
+                                            app.settingsRepository.setMemoryProfile(key)
+                                            val newTier = ModelCatalog.DeviceMemoryTier.fromKey(key) ?: detectedTier
+                                            val newDefault = ModelCatalog.defaultActiveModelIdForLanguage(
+                                                settings.transcriptionLanguage,
+                                                newTier
+                                            )
+                                            app.settingsRepository.setActiveAsrModel(newDefault)
+                                            app.modelManager.ensureRecommendedModelsForLanguage(
+                                                settings.transcriptionLanguage,
+                                                newTier
+                                            )
+                                        }
+                                    },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = {
+                                scope.launch {
+                                    app.settingsRepository.resetModelSettingsToDefaults()
+                                    app.modelManager.clearAllUserRemoved()
+                                    val fresh = app.settingsRepository.getSettings()
+                                    app.modelManager.ensureRecommendedModelsForLanguage(
+                                        fresh.transcriptionLanguage,
+                                        fresh.effectiveMemoryTier
+                                    )
+                                }
+                            }
+                        ) {
+                            Text("Reset Model Settings to Defaults")
                         }
                     }
                 }
@@ -333,6 +413,11 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.5.0
+                        • Automatic background model downloads based on detected device RAM and selected language—no setup prompts required.
+                        • Added Device Memory profile in Settings (Auto / Compact / Balanced / High-Memory) so defaults adapt to phone RAM and can be overridden anytime.
+                        • Polished Share Meeting bottom sheet (Share Transcript, Copy Transcript, Share Audio .wav) with proper Android Sharesheet titles & file previews.
+
                         v1.4.0
                         • Critical fix: Prevented Room ON DELETE CASCADE from wiping saved transcripts and speaker labels when updating meeting status.
                         • Diarization-first turn-guided transcription: multi-speaker conversations now preserve individual speaker turns instead of collapsing into Speaker 1.

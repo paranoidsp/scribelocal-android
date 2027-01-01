@@ -119,6 +119,7 @@ fun MeetingsScreen(
     val activeModelInstalled = settings?.let {
         modelStates[it.activeAsrModelId] is ModelInstallState.Installed
     } ?: false
+    val downloadingEntry = modelStates.entries.firstOrNull { it.value is ModelInstallState.Downloading }
 
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -282,31 +283,37 @@ fun MeetingsScreen(
                     }
                 }
 
-                if (settings != null && !activeModelInstalled) {
-                    item(key = "setup_banner") {
+                if (downloadingEntry != null) {
+                    val dlSpec = com.scribelocal.app.data.models.ModelCatalog.findById(downloadingEntry.key)
+                    val dlState = downloadingEntry.value as ModelInstallState.Downloading
+                    item(key = "bg_model_download") {
                         Card(
                             colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer
                             ),
-                            shape = RoundedCornerShape(16.dp)
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenModelsTab() }
                         ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
+                            Column(modifier = Modifier.padding(14.dp)) {
                                 Text(
-                                    "Download an On-Device Model",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    "Preparing offline models: ${dlSpec?.name ?: downloadingEntry.key}",
+                                    style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(2.dp))
                                 Text(
-                                    "You can record right now, and download Parakeet (English), Whisper (Hindi/Telugu/Sanskrit/English), and Speaker Diarization models in the Models tab.",
+                                    "${dlState.statusText} • You can record right away.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
-                                Spacer(Modifier.height(10.dp))
-                                Button(onClick = onOpenModelsTab) {
-                                    Text("Open Models")
-                                }
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { dlState.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
                         }
                     }

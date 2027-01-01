@@ -217,4 +217,69 @@ object ModelCatalog {
     fun asrModels(): List<ModelSpec> = allModels.filter {
         it.category == ModelCategory.ASR_ENGLISH || it.category == ModelCategory.ASR_MULTILINGUAL_INDIC
     }
+
+    enum class DeviceMemoryTier(val key: String, val label: String) {
+        LOW("low", "Compact (< 6 GB RAM)"),
+        STANDARD("standard", "Balanced (6–10 GB RAM)"),
+        HIGH("high", "High-Memory (10+ GB RAM)");
+
+        companion object {
+            fun fromKey(key: String?): DeviceMemoryTier? = entries.find { it.key == key }
+        }
+    }
+
+    fun classifyMemoryTier(totalRamBytes: Long): DeviceMemoryTier {
+        val gb = totalRamBytes / (1024.0 * 1024.0 * 1024.0)
+        return when {
+            gb >= 9.5 -> DeviceMemoryTier.HIGH
+            gb >= 5.5 -> DeviceMemoryTier.STANDARD
+            else -> DeviceMemoryTier.LOW
+        }
+    }
+
+    /**
+     * Ordered list of recommended models to auto-download in the background for a language & RAM tier:
+     * 1. Pipeline pack (~29 MB: Silero VAD + Pyannote + 3D-Speaker)
+     * 2. Fast live-caption model (Moonshine Base EN or Whisper Base)
+     * 3. High-accuracy background polish model (Parakeet v2 / Whisper Small / Whisper Large-v3 Turbo)
+     */
+    fun recommendedModelIdsForLanguage(
+        languageCode: String,
+        tier: DeviceMemoryTier = DeviceMemoryTier.STANDARD
+    ): List<String> {
+        val pipeline = listOf(VAD_MODEL_ID, DIARIZATION_SEG_MODEL_ID, DIARIZATION_EMB_MODEL_ID)
+        val isEnglish = languageCode.lowercase() in setOf("en", "english")
+        val asr = if (isEnglish) {
+            when (tier) {
+                DeviceMemoryTier.LOW -> listOf("moonshine-base-en-int8")
+                DeviceMemoryTier.STANDARD, DeviceMemoryTier.HIGH -> listOf("moonshine-base-en-int8", DEFAULT_ASR_MODEL_ID)
+            }
+        } else {
+            when (tier) {
+                DeviceMemoryTier.LOW -> listOf("whisper-base")
+                DeviceMemoryTier.STANDARD -> listOf("whisper-base", "whisper-small")
+                DeviceMemoryTier.HIGH -> listOf("whisper-base", "whisper-large-v3-turbo")
+            }
+        }
+        return pipeline + asr
+    }
+
+    fun defaultActiveModelIdForLanguage(
+        languageCode: String,
+        tier: DeviceMemoryTier = DeviceMemoryTier.STANDARD
+    ): String {
+        val isEnglish = languageCode.lowercase() in setOf("en", "english")
+        return if (isEnglish) {
+            when (tier) {
+                DeviceMemoryTier.LOW -> "moonshine-base-en-int8"
+                DeviceMemoryTier.STANDARD, DeviceMemoryTier.HIGH -> DEFAULT_ASR_MODEL_ID
+            }
+        } else {
+            when (tier) {
+                DeviceMemoryTier.LOW -> "whisper-base"
+                DeviceMemoryTier.STANDARD -> "whisper-small"
+                DeviceMemoryTier.HIGH -> "whisper-large-v3-turbo"
+            }
+        }
+    }
 }

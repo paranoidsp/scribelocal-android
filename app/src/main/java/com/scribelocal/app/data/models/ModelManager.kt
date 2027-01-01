@@ -72,9 +72,11 @@ class ModelManager(context: Context) {
     }
 
     private val modelsRootDir = File(context.filesDir, "models").apply { mkdirs() }
+    private val prefs = context.getSharedPreferences("scribelocal_model_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val pausedByUser = ConcurrentHashMap<String, Boolean>()
+    private var autoDownloadJob: Job? = null
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -124,6 +126,7 @@ class ModelManager(context: Context) {
     fun downloadModel(spec: ModelSpec) {
         if (activeJobs.containsKey(spec.id)) return
         pausedByUser.remove(spec.id)
+        clearUserRemoved(spec.id)
 
         val job = scope.launch {
             val targetDir = modelDir(spec.id)
@@ -228,6 +231,7 @@ class ModelManager(context: Context) {
 
     fun cancelDownload(modelId: String) {
         pausedByUser.remove(modelId)
+        markUserRemoved(modelId)
         activeJobs.remove(modelId)?.cancel()
         tempDir(modelId).deleteRecursively()
         updateState(modelId, ModelInstallState.NotInstalled)
@@ -237,6 +241,53 @@ class ModelManager(context: Context) {
         cancelDownload(modelId)
         modelDir(modelId).deleteRecursively()
         updateState(modelId, ModelInstallState.NotInstalled)
+    }
+
+    private fun isUserRemoved(modelId: String): Boolean =
+        prefs.getBoolean("removed_$modelId", false)
+
+    private fun markUserRemoved(modelId: String) {
+        prefs.edit().putBoolean("removed_$modelId", true).apply()
+    }
+
+    private fun clearUserRemoved(modelId: String) {
+        prefs.edit().remove("removed_$modelId").apply()
+    }
+
+    fun clearAllUserRemoved() {
+        prefs.edit().clear().apply()
+        pausedByUser.clear()
+    }
+
+    /**
+     * Automatically downloads the recommended default models for [languageCode] sequentially
+     * in the background without prompting the user. Skips models already installed or
+     * explicitly removed/paused by the user.
+     */
+    fun ensureRecommendedModelsForLanguage(
+        languageCode: String,
+        tier: ModelCatalog.DeviceMemoryTier = ModelCatalog.DeviceMemoryTier.STANDARD
+    ) {
+        val desiredIds = ModelCatalog.recommendedModelIdsForLanguage(languageCode, tier)
+        val pendingSpecs = desiredIds
+            .mapNotNull { ModelCatalog.findById(it) }
+            .filter { spec ->
+                !isInstalled(spec.id) &&
+                    !isUserRemoved(spec.id) &&
+                    pausedByUser[spec.id] != true
+            }
+        if (pendingSpecs.isEmpty()) return
+
+        autoDownloadJob?.cancel()
+        autoDownloadJob = scope.launch {
+            for (spec in pendingSpecs) {
+                if (isInstalled(spec.id) || isUserRemoved(spec.id) || pausedByUser[spec.id] == true) {
+                    continue
+                }
+                downloadModel(spec)
+                activeJobs[spec.id]?.join()
+            }
+        }
     }
 
     private fun probeRemoteFile(url: String): RemoteFileInfo {

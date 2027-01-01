@@ -1,5 +1,8 @@
 package com.scribelocal.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
 import androidx.compose.foundation.background
@@ -27,7 +30,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -45,11 +50,15 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -182,23 +191,13 @@ fun MeetingDetailScreen(
     var showRenameTitle by remember { mutableStateOf(false) }
     var editingSpeakerIndex by remember { mutableStateOf<Int?>(null) }
     var showRetranscribeDialog by remember { mutableStateOf(false) }
+    var showShareSheet by remember { mutableStateOf(false) }
     var showStatsExpanded by remember { mutableStateOf(true) }
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    fun shareAudio() {
-        val m = meeting ?: return
-        val uri = com.scribelocal.app.audio.AudioStorageHelper.getShareableAudioUri(context, m.audioPath) ?: return
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "audio/wav"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "${m.title}.wav")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(shareIntent, "Share Recording (.wav)"))
-    }
-
-    fun shareTranscript() {
-        val m = meeting ?: return
-        val md = buildString {
+    fun buildTranscriptMarkdown(): String {
+        val m = meeting ?: return ""
+        return buildString {
             appendLine("# ${m.title}")
             currentRun?.let { run ->
                 appendLine("_Model: ${run.modelName} • Language: ${run.languageRequested}_")
@@ -211,15 +210,53 @@ fun MeetingDetailScreen(
                 appendLine()
             }
         }
+    }
+
+    fun shareAudio() {
+        val m = meeting ?: return
+        val uri = com.scribelocal.app.audio.AudioStorageHelper.getShareableAudioUri(context, m.audioPath) ?: return
+        val safeTitle = m.title.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().ifBlank { "Meeting" }
+        val fileName = "$safeTitle.wav"
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "audio/wav"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            clipData = ClipData.newUri(context.contentResolver, fileName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share Audio Recording").apply {
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        context.startActivity(chooser)
+    }
+
+    fun shareTranscript() {
+        val m = meeting ?: return
+        val md = buildTranscriptMarkdown()
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, m.title)
+            putExtra(Intent.EXTRA_TITLE, m.title)
             putExtra(Intent.EXTRA_TEXT, md)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Export Meeting Transcript"))
+        val chooser = Intent.createChooser(shareIntent, "Share Transcript").apply {
+            putExtra(Intent.EXTRA_TITLE, m.title)
+        }
+        context.startActivity(chooser)
+    }
+
+    fun copyTranscript() {
+        val m = meeting ?: return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(m.title, buildTranscriptMarkdown()))
+        scope.launch {
+            snackbarHostState.showSnackbar("Transcript copied to clipboard")
+        }
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -242,16 +279,8 @@ fun MeetingDetailScreen(
                         Icon(Icons.Default.Refresh, contentDescription = "Re-transcribe / Run model")
                     }
                     if (meeting != null) {
-                        IconButton(onClick = { shareAudio() }) {
-                            Icon(
-                                androidx.compose.material.icons.Icons.Default.AudioFile,
-                                contentDescription = "Share audio (.wav)"
-                            )
-                        }
-                    }
-                    if (segments.isNotEmpty()) {
-                        IconButton(onClick = { shareTranscript() }) {
-                            Icon(Icons.Default.Share, contentDescription = "Share transcript")
+                        IconButton(onClick = { showShareSheet = true }) {
+                            Icon(Icons.Default.Share, contentDescription = "Share meeting")
                         }
                     }
                 }
@@ -441,6 +470,81 @@ fun MeetingDetailScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    if (showShareSheet && meeting != null) {
+        val m = meeting!!
+        val wordCount = remember(segments) {
+            segments.sumOf { it.text.split(Regex("\\s+")).count { w -> w.isNotBlank() } }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showShareSheet = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                    Text(
+                        "Share Meeting",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "${m.title} • ${RecordingService.formatDuration(m.durationMs)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider()
+
+                if (segments.isNotEmpty()) {
+                    ListItem(
+                        headlineContent = { Text("Share Transcript") },
+                        supportingContent = {
+                            val modelTag = currentRun?.modelName?.let { " • $it" } ?: ""
+                            Text("$wordCount words (Markdown / text)$modelTag")
+                        },
+                        leadingContent = {
+                            Icon(Icons.Default.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        },
+                        modifier = Modifier.clickable {
+                            showShareSheet = false
+                            shareTranscript()
+                        }
+                    )
+                    ListItem(
+                        headlineContent = { Text("Copy Transcript") },
+                        supportingContent = { Text("Copy formatted transcript to clipboard") },
+                        leadingContent = {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        },
+                        modifier = Modifier.clickable {
+                            showShareSheet = false
+                            copyTranscript()
+                        }
+                    )
+                }
+
+                ListItem(
+                    headlineContent = { Text("Share Audio Recording (.wav)") },
+                    supportingContent = {
+                        Text("${RecordingService.formatDuration(m.durationMs)} • 16 kHz mono WAV")
+                    },
+                    leadingContent = {
+                        Icon(Icons.Default.AudioFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    },
+                    modifier = Modifier.clickable {
+                        showShareSheet = false
+                        shareAudio()
+                    }
+                )
             }
         }
     }

@@ -95,4 +95,36 @@ class ModelManagerTest {
         assertNotNull(manager.resolveDiarizationSegmentationPath())
         assertNotNull(manager.resolveDiarizationEmbeddingPath())
     }
+
+    @Test
+    fun memoryTierAndRecommendedModelsAdaptToRamAndLanguage() {
+        val gb = 1024L * 1024L * 1024L
+        assertEquals(ModelCatalog.DeviceMemoryTier.LOW, ModelCatalog.classifyMemoryTier(4L * gb))
+        assertEquals(ModelCatalog.DeviceMemoryTier.STANDARD, ModelCatalog.classifyMemoryTier(8L * gb))
+        assertEquals(ModelCatalog.DeviceMemoryTier.HIGH, ModelCatalog.classifyMemoryTier(12L * gb))
+
+        // English on Standard/High RAM: Moonshine fast live + Parakeet v2 polish
+        val enStd = ModelCatalog.recommendedModelIdsForLanguage("en", ModelCatalog.DeviceMemoryTier.STANDARD)
+        assertTrue(enStd.contains("moonshine-base-en-int8"))
+        assertTrue(enStd.contains(ModelCatalog.DEFAULT_ASR_MODEL_ID))
+        assertEquals(ModelCatalog.DEFAULT_ASR_MODEL_ID, ModelCatalog.defaultActiveModelIdForLanguage("en", ModelCatalog.DeviceMemoryTier.STANDARD))
+
+        // English on Low RAM (<6 GB): Moonshine only (avoids OOM)
+        val enLow = ModelCatalog.recommendedModelIdsForLanguage("en", ModelCatalog.DeviceMemoryTier.LOW)
+        assertTrue(enLow.contains("moonshine-base-en-int8"))
+        assertFalse(enLow.contains(ModelCatalog.DEFAULT_ASR_MODEL_ID))
+        assertEquals("moonshine-base-en-int8", ModelCatalog.defaultActiveModelIdForLanguage("en", ModelCatalog.DeviceMemoryTier.LOW))
+
+        // Hindi on High RAM (12 GB+): Whisper Base live + Whisper Large-v3 Turbo polish
+        val hiHigh = ModelCatalog.recommendedModelIdsForLanguage("hi", ModelCatalog.DeviceMemoryTier.HIGH)
+        assertTrue(hiHigh.contains("whisper-base"))
+        assertTrue(hiHigh.contains("whisper-large-v3-turbo"))
+        assertEquals("whisper-large-v3-turbo", ModelCatalog.defaultActiveModelIdForLanguage("hi", ModelCatalog.DeviceMemoryTier.HIGH))
+
+        // Hindi on Standard RAM (8 GB): Whisper Base live + Whisper Small polish
+        assertEquals("whisper-small", ModelCatalog.defaultActiveModelIdForLanguage("hi", ModelCatalog.DeviceMemoryTier.STANDARD))
+
+        // Hindi on Low RAM (4 GB): Whisper Base
+        assertEquals("whisper-base", ModelCatalog.defaultActiveModelIdForLanguage("hi", ModelCatalog.DeviceMemoryTier.LOW))
+    }
 }
