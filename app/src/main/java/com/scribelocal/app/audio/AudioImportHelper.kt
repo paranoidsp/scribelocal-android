@@ -7,31 +7,34 @@ import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 data class ImportedAudioResult(
     val title: String,
-    val wavFile: File,
+    val audioPath: String,
     val durationMs: Long
 )
 
 object AudioImportHelper {
 
     /**
-     * Decodes any Android-supported audio URI (WAV, M4A, MP3, OGG, AAC, FLAC) into a
-     * 16 kHz, 16-bit, mono PCM WAV file ready for sherpa-onnx ASR and speaker diarization.
+     * Decodes any Android-supported audio URI (WAV, M4A, MP3, OGG, AAC, FLAC) directly into a
+     * 16 kHz, 16-bit, mono PCM WAV file stored in public Recordings/ScribeLocal/.
      */
     fun importTo16kMonoWav(
         context: Context,
-        uri: Uri,
-        destWavFile: File
+        uri: Uri
     ): ImportedAudioResult {
         val displayName = resolveDisplayName(context, uri)
             ?.substringBeforeLast('.')
             ?.ifBlank { null }
             ?: "Imported Audio"
+
+        val targetFileName = AudioStorageHelper.buildRecordingFileName(displayName)
+        val targetPath = AudioStorageHelper.createRecordingTarget(context, targetFileName)
 
         val extractor = MediaExtractor()
         try {
@@ -48,6 +51,7 @@ object AudioImportHelper {
                 }
             }
             if (audioTrackIndex < 0 || inputFormat == null) {
+                AudioStorageHelper.deleteAudio(context, targetPath)
                 throw IllegalArgumentException("No audio track found in selected file.")
             }
 
@@ -63,15 +67,40 @@ object AudioImportHelper {
                 codec.configure(inputFormat, null, null, 0)
                 codec.start()
 
-                RandomAccessFile(destWavFile, "rw").use { raf ->
+                val writeBytes: (ByteArray) -> Unit
+                val finalizeHeader: (Long) -> Unit
+                val closeOutput: () -> Unit
+
+                if (AudioStorageHelper.isContentUri(targetPath)) {
+                    val pfd = context.contentResolver.openFileDescriptor(Uri.parse(targetPath), "rw")
+                        ?: throw IllegalStateException("Unable to open public recording file")
+                    val fos = FileOutputStream(pfd.fileDescriptor)
+                    val ch = fos.channel
+                    WavFileHelper.writeHeader(ch, 0L)
+                    ch.position(WavFileHelper.HEADER_SIZE.toLong())
+                    writeBytes = { bytes ->
+                        val bb = ByteBuffer.wrap(bytes)
+                        while (bb.hasRemaining()) ch.write(bb)
+                    }
+                    finalizeHeader = { total -> WavFileHelper.writeHeader(ch, total) }
+                    closeOutput = {
+                        runCatching { fos.close() }
+                        runCatching { pfd.close() }
+                    }
+                } else {
+                    val raf = RandomAccessFile(File(targetPath), "rw")
                     raf.setLength(0L)
                     WavFileHelper.writeHeader(raf, 0L)
                     raf.seek(WavFileHelper.HEADER_SIZE.toLong())
+                    writeBytes = { bytes -> raf.write(bytes) }
+                    finalizeHeader = { total -> WavFileHelper.writeHeader(raf, total) }
+                    closeOutput = { runCatching { raf.close() } }
+                }
 
+                try {
                     val bufferInfo = MediaCodec.BufferInfo()
                     var inputDone = false
                     var outputDone = false
-                    // Linear resampler state across buffers
                     var resamplePos = 0.0
 
                     while (!outputDone) {
@@ -120,7 +149,7 @@ object AudioImportHelper {
                                     resamplePos = nextPos
                                     if (resampled.isNotEmpty()) {
                                         val bytes = shortsToLittleEndianBytes(resampled)
-                                        raf.write(bytes)
+                                        writeBytes(bytes)
                                         totalOutBytes += bytes.size
                                     }
                                 }
@@ -132,7 +161,9 @@ object AudioImportHelper {
                         }
                     }
 
-                    WavFileHelper.writeHeader(raf, totalOutBytes)
+                    finalizeHeader(totalOutBytes)
+                } finally {
+                    closeOutput()
                 }
             } finally {
                 runCatching { codec.stop() }
@@ -140,11 +171,15 @@ object AudioImportHelper {
             }
 
             val durationMs = (totalOutBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
+            AudioStorageHelper.finalizePendingRecording(context, targetPath, durationMs)
             return ImportedAudioResult(
                 title = displayName,
-                wavFile = destWavFile,
+                audioPath = targetPath,
                 durationMs = durationMs
             )
+        } catch (e: Exception) {
+            AudioStorageHelper.deleteAudio(context, targetPath)
+            throw e
         } finally {
             runCatching { extractor.release() }
         }

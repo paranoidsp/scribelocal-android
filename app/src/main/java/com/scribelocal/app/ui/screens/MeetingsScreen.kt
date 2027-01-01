@@ -128,11 +128,8 @@ fun MeetingsScreen(
             importStatus = "Importing & converting audio to 16 kHz WAV…"
             try {
                 val meetingId = UUID.randomUUID().toString()
-                val recordingsDir = File(context.filesDir, "recordings").apply { mkdirs() }
-                val destWav = File(recordingsDir, "$meetingId.wav")
-
                 val imported = withContext(Dispatchers.IO) {
-                    AudioImportHelper.importTo16kMonoWav(context, uri, destWav)
+                    AudioImportHelper.importTo16kMonoWav(context, uri)
                 }
 
                 withContext(Dispatchers.IO) {
@@ -142,7 +139,7 @@ fun MeetingsScreen(
                             title = imported.title,
                             createdAtMs = System.currentTimeMillis(),
                             durationMs = imported.durationMs,
-                            audioPath = imported.wavFile.absolutePath,
+                            audioPath = imported.audioPath,
                             status = MeetingStatus.RECORDED
                         )
                     )
@@ -377,7 +374,7 @@ fun MeetingsScreen(
                             },
                             onDelete = {
                                 scope.launch(Dispatchers.IO) {
-                                    File(meeting.audioPath).delete()
+                                    com.scribelocal.app.audio.AudioStorageHelper.deleteAudio(context, meeting.audioPath)
                                     app.database.meetingDao().deleteMeeting(meeting.id)
                                 }
                             }

@@ -82,7 +82,7 @@ class TranscriptionService : Service() {
         serviceScope.launch {
             val app = application as ScribeLocalApp
             val dao = app.database.meetingDao()
-            val engine = LocalTranscriptionEngine(app.modelManager)
+            val engine = LocalTranscriptionEngine(applicationContext, app.modelManager)
 
             try {
                 while (true) {
@@ -100,7 +100,7 @@ class TranscriptionService : Service() {
                     try {
                         val output = engine.transcribeAndDiarize(
                             meetingId = req.meetingId,
-                            audioFile = File(meeting.audioPath),
+                            audioPath = meeting.audioPath,
                             settings = settings,
                             overrideModelId = req.overrideModelId,
                             overrideLanguage = req.overrideLanguage

@@ -333,6 +333,10 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.3.0
+                        • Recordings are now saved directly in public Recordings/ScribeLocal/ (accessible in any Android file manager, no private duplicate).
+                        • Added Share Audio (.wav) button on the Meeting Detail screen alongside Share Transcript.
+
                         v1.2.1
                         • Visible app version in Meetings and Settings top bars.
                         • Added in-app What's New / Changelog viewer in Settings.

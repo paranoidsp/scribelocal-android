@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
@@ -147,7 +148,11 @@ fun MeetingDetailScreen(
         val path = meeting?.audioPath ?: return@LaunchedEffect
         runCatching {
             mediaPlayer.reset()
-            mediaPlayer.setDataSource(path)
+            if (com.scribelocal.app.audio.AudioStorageHelper.isContentUri(path)) {
+                mediaPlayer.setDataSource(context, android.net.Uri.parse(path))
+            } else {
+                mediaPlayer.setDataSource(path)
+            }
             mediaPlayer.prepare()
             totalDurMs = mediaPlayer.duration.coerceAtLeast(1)
             playerPrepared = true
@@ -178,6 +183,18 @@ fun MeetingDetailScreen(
     var editingSpeakerIndex by remember { mutableStateOf<Int?>(null) }
     var showRetranscribeDialog by remember { mutableStateOf(false) }
     var showStatsExpanded by remember { mutableStateOf(true) }
+
+    fun shareAudio() {
+        val m = meeting ?: return
+        val uri = com.scribelocal.app.audio.AudioStorageHelper.getShareableAudioUri(context, m.audioPath) ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "audio/wav"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "${m.title}.wav")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share Recording (.wav)"))
+    }
 
     fun shareTranscript() {
         val m = meeting ?: return
@@ -224,9 +241,17 @@ fun MeetingDetailScreen(
                     IconButton(onClick = { showRetranscribeDialog = true }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Re-transcribe / Run model")
                     }
+                    if (meeting != null) {
+                        IconButton(onClick = { shareAudio() }) {
+                            Icon(
+                                androidx.compose.material.icons.Icons.Default.AudioFile,
+                                contentDescription = "Share audio (.wav)"
+                            )
+                        }
+                    }
                     if (segments.isNotEmpty()) {
                         IconButton(onClick = { shareTranscript() }) {
-                            Icon(Icons.Default.Share, contentDescription = "Export transcript")
+                            Icon(Icons.Default.Share, contentDescription = "Share transcript")
                         }
                     }
                 }

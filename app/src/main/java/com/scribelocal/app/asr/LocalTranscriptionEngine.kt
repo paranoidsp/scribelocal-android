@@ -53,23 +53,26 @@ internal data class RawTranscriptPiece(
     val text: String
 )
 
-class LocalTranscriptionEngine(private val modelManager: ModelManager) {
+class LocalTranscriptionEngine(
+    private val context: android.content.Context,
+    private val modelManager: ModelManager
+) {
 
     suspend fun transcribeAndDiarize(
         meetingId: String,
-        audioFile: File,
+        audioPath: String,
         settings: AppSettings,
         overrideModelId: String? = null,
         overrideLanguage: String? = null,
         onProgress: suspend (percent: Int, stage: String) -> Unit
     ): TranscriptionOutput {
-        if (!audioFile.exists() || audioFile.length() <= WavFileHelper.HEADER_SIZE) {
+        if (!WavFileHelper.existsAndNonEmpty(context, audioPath)) {
             throw IllegalStateException("Audio file is missing or empty.")
         }
 
         val totalStartMs = System.currentTimeMillis()
         val runId = UUID.randomUUID().toString()
-        val audioDurationMs = (WavFileHelper.getTotalSamples(audioFile) * 1000L) / WavFileHelper.SAMPLE_RATE
+        val audioDurationMs = (WavFileHelper.getTotalSamples(context, audioPath) * 1000L) / WavFileHelper.SAMPLE_RATE
 
         val modelId = overrideModelId ?: settings.activeAsrModelId
         val modelSpec = ModelCatalog.findById(modelId)
@@ -86,7 +89,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
 
         onProgress(5, "Detecting speech segments…")
         val vadStart = System.currentTimeMillis()
-        val speechChunks = extractSpeechChunks(audioFile, settings.numThreads)
+        val speechChunks = extractSpeechChunks(audioPath, settings.numThreads)
         val vadMs = System.currentTimeMillis() - vadStart
 
         if (speechChunks.isEmpty()) {
@@ -147,7 +150,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
             onProgress(72, "Separating speakers (diarization)…")
             val diarStart = System.currentTimeMillis()
-            val turns = runSpeakerDiarization(audioFile, settings) { pct, stage ->
+            val turns = runSpeakerDiarization(audioPath, settings) { pct, stage ->
                 kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
             }
             diarizationMs = System.currentTimeMillis() - diarStart
@@ -196,24 +199,24 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         return TranscriptionOutput(run = runEntity, segments = aligned)
     }
 
-    private fun extractSpeechChunks(audioFile: File, numThreads: Int): List<RawSpeechChunk> {
+    private fun extractSpeechChunks(audioPath: String, numThreads: Int): List<RawSpeechChunk> {
         val vadPath = modelManager.resolveVadModelPath()
         if (vadPath != null) {
             val vadChunks = runCatching {
-                extractSpeechChunksWithSileroVad(audioFile, vadPath, numThreads)
+                extractSpeechChunksWithSileroVad(audioPath, vadPath, numThreads)
             }.getOrDefault(emptyList())
             if (vadChunks.isNotEmpty()) return vadChunks
         }
-        return extractFixedWindowChunks(audioFile)
+        return extractFixedWindowChunks(audioPath)
     }
 
-    private fun extractFixedWindowChunks(audioFile: File): List<RawSpeechChunk> {
-        val totalSamples = WavFileHelper.getTotalSamples(audioFile)
+    private fun extractFixedWindowChunks(audioPath: String): List<RawSpeechChunk> {
+        val totalSamples = WavFileHelper.getTotalSamples(context, audioPath)
         val sliceSamples = 20 * WavFileHelper.SAMPLE_RATE
         val chunks = mutableListOf<RawSpeechChunk>()
         var offset = 0L
         while (offset < totalSamples) {
-            val samples = WavFileHelper.readFloatWindow(audioFile, offset, sliceSamples)
+            val samples = WavFileHelper.readFloatWindow(context, audioPath, offset, sliceSamples)
             if (samples.isNotEmpty()) {
                 val startMs = (offset * 1000L) / WavFileHelper.SAMPLE_RATE
                 val endMs = ((offset + samples.size) * 1000L) / WavFileHelper.SAMPLE_RATE
@@ -225,7 +228,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
     }
 
     private fun extractSpeechChunksWithSileroVad(
-        audioFile: File,
+        audioPath: String,
         vadModelPath: String,
         numThreads: Int
     ): List<RawSpeechChunk> {
@@ -248,7 +251,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         val chunks = mutableListOf<RawSpeechChunk>()
         try {
             val windowSize = 512
-            WavFileHelper.streamFloatChunks(audioFile, windowSize) { buf, validLen ->
+            WavFileHelper.streamFloatChunks(context, audioPath, windowSize) { buf, validLen ->
                 val slice = if (validLen == buf.size) buf else buf.copyOf(validLen)
                 vad.acceptWaveform(slice)
                 while (!vad.empty()) {
@@ -334,7 +337,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
     }
 
     private fun runSpeakerDiarization(
-        audioFile: File,
+        audioPath: String,
         settings: AppSettings,
         onProgress: (percent: Int, stage: String) -> Unit
     ): List<DiarizationTurn> {
@@ -368,12 +371,12 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         val diarizer = OfflineSpeakerDiarization(null, config)
         val turns = mutableListOf<DiarizationTurn>()
         try {
-            val totalSamples = WavFileHelper.getTotalSamples(audioFile)
+            val totalSamples = WavFileHelper.getTotalSamples(context, audioPath)
             val maxWindowSamples = 35L * 60L * WavFileHelper.SAMPLE_RATE
             var offset = 0L
             while (offset < totalSamples) {
                 val windowLen = minOf(maxWindowSamples, totalSamples - offset).toInt()
-                val windowSamples = WavFileHelper.readFloatWindow(audioFile, offset, windowLen)
+                val windowSamples = WavFileHelper.readFloatWindow(context, audioPath, offset, windowLen)
                 val offsetMs = (offset * 1000L) / WavFileHelper.SAMPLE_RATE
 
                 val segments = diarizer.processWithCallback(

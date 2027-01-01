@@ -71,7 +71,7 @@ class RecordingService : Service() {
     private val lineIdCounter = AtomicLong(1L)
 
     private var currentMeetingId: String? = null
-    private var currentAudioFile: File? = null
+    private var currentAudioPath: String? = null
     private var createdAtMs: Long = 0L
     private var recordedBytes: Long = 0L
 
@@ -130,11 +130,11 @@ class RecordingService : Service() {
 
         val meetingId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val recordingsDir = File(filesDir, "recordings").apply { mkdirs() }
-        val audioFile = File(recordingsDir, "$meetingId.wav")
+        val fileName = com.scribelocal.app.audio.AudioStorageHelper.buildRecordingFileName("Meeting", now)
+        val audioPath = com.scribelocal.app.audio.AudioStorageHelper.createRecordingTarget(applicationContext, fileName)
 
         currentMeetingId = meetingId
-        currentAudioFile = audioFile
+        currentAudioPath = audioPath
         createdAtMs = now
         recordedBytes = 0L
         isPaused.set(false)
@@ -151,7 +151,7 @@ class RecordingService : Service() {
                     title = defaultTitle,
                     createdAtMs = now,
                     durationMs = 0L,
-                    audioPath = audioFile.absolutePath,
+                    audioPath = audioPath,
                     status = MeetingStatus.RECORDING
                 )
             )
@@ -187,10 +187,40 @@ class RecordingService : Service() {
                 minBuf * 2
             )
 
-            RandomAccessFile(audioFile, "rw").use { raf ->
+            val writeChunk: (ByteArray, Int) -> Unit
+            val syncHeader: (Long) -> Unit
+            val closeOutput: () -> Unit
+
+            if (com.scribelocal.app.audio.AudioStorageHelper.isContentUri(audioPath)) {
+                val pfd = contentResolver.openFileDescriptor(android.net.Uri.parse(audioPath), "rw")
+                    ?: throw IllegalStateException("Cannot open public recording file")
+                val fos = java.io.FileOutputStream(pfd.fileDescriptor)
+                val ch = fos.channel
+                WavFileHelper.writeHeader(ch, 0L)
+                ch.position(WavFileHelper.HEADER_SIZE.toLong())
+                writeChunk = { bytes, len ->
+                    val bb = java.nio.ByteBuffer.wrap(bytes, 0, len)
+                    while (bb.hasRemaining()) ch.write(bb)
+                }
+                syncHeader = { total -> WavFileHelper.writeHeader(ch, total) }
+                closeOutput = {
+                    runCatching { fos.close() }
+                    runCatching { pfd.close() }
+                }
+            } else {
+                val raf = RandomAccessFile(File(audioPath), "rw")
                 WavFileHelper.writeHeader(raf, 0L)
                 raf.seek(WavFileHelper.HEADER_SIZE.toLong())
+                writeChunk = { bytes, len -> raf.write(bytes, 0, len) }
+                syncHeader = { total ->
+                    val pos = raf.filePointer
+                    WavFileHelper.writeHeader(raf, total)
+                    raf.seek(pos)
+                }
+                closeOutput = { runCatching { raf.close() } }
+            }
 
+            try {
                 val buffer = ByteArray(minBuf)
                 audioRecord.startRecording()
 
@@ -198,56 +228,52 @@ class RecordingService : Service() {
                 var lastHeaderSync = 0L
                 var lastNotifUpdate = 0L
 
-                try {
-                    while (isActive && !isStopping.get()) {
-                        if (isPaused.get()) {
-                            delay(100)
-                            continue
+                while (isActive && !isStopping.get()) {
+                    if (isPaused.get()) {
+                        delay(100)
+                        continue
+                    }
+                    val read = audioRecord.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        writeChunk(buffer, read)
+                        recordedBytes += read
+
+                        val floatChunk = pcm16ToFloats(buffer, read)
+                        channel.trySend(floatChunk)
+
+                        val elapsedMs = (recordedBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
+                        val nowMs = System.currentTimeMillis()
+
+                        if (nowMs - lastUiUpdate >= 80) {
+                            lastUiUpdate = nowMs
+                            val amp = computeRmsAmplitude(floatChunk)
+                            RecordingStateHolder.transform {
+                                it.copy(
+                                    phase = RecordingPhase.RECORDING,
+                                    meetingId = meetingId,
+                                    elapsedMs = elapsedMs,
+                                    amplitude = amp
+                                )
+                            }
                         }
-                        val read = audioRecord.read(buffer, 0, buffer.size)
-                        if (read > 0) {
-                            raf.write(buffer, 0, read)
-                            recordedBytes += read
 
-                            val floatChunk = pcm16ToFloats(buffer, read)
-                            channel.trySend(floatChunk)
+                        if (nowMs - lastNotifUpdate >= 1000) {
+                            lastNotifUpdate = nowMs
+                            updateNotification("Recording meeting • ${formatDuration(elapsedMs)}")
+                        }
 
-                            val elapsedMs = (recordedBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
-                            val nowMs = System.currentTimeMillis()
-
-                            if (nowMs - lastUiUpdate >= 80) {
-                                lastUiUpdate = nowMs
-                                val amp = computeRmsAmplitude(floatChunk)
-                                RecordingStateHolder.transform {
-                                    it.copy(
-                                        phase = RecordingPhase.RECORDING,
-                                        meetingId = meetingId,
-                                        elapsedMs = elapsedMs,
-                                        amplitude = amp
-                                    )
-                                }
-                            }
-
-                            if (nowMs - lastNotifUpdate >= 1000) {
-                                lastNotifUpdate = nowMs
-                                updateNotification("Recording meeting • ${formatDuration(elapsedMs)}")
-                            }
-
-                            // Periodically flush WAV header every 10s so crashes never lose audio
-                            if (nowMs - lastHeaderSync >= 10_000) {
-                                lastHeaderSync = nowMs
-                                val pos = raf.filePointer
-                                WavFileHelper.writeHeader(raf, recordedBytes)
-                                raf.seek(pos)
-                            }
+                        if (nowMs - lastHeaderSync >= 10_000) {
+                            lastHeaderSync = nowMs
+                            syncHeader(recordedBytes)
                         }
                     }
-                } finally {
-                    runCatching { audioRecord.stop() }
-                    runCatching { audioRecord.release() }
-                    WavFileHelper.writeHeader(raf, recordedBytes)
-                    channel.close()
                 }
+            } finally {
+                runCatching { audioRecord.stop() }
+                runCatching { audioRecord.release() }
+                runCatching { syncHeader(recordedBytes) }
+                closeOutput()
+                channel.close()
             }
         }
     }
@@ -281,7 +307,7 @@ class RecordingService : Service() {
         var spkManager: SpeakerEmbeddingManager? = null
 
         try {
-            val engine = LocalTranscriptionEngine(app.modelManager)
+            val engine = LocalTranscriptionEngine(applicationContext, app.modelManager)
             recognizer = engine.buildOfflineRecognizer(
                 spec = spec,
                 languageCode = effectiveLang,
@@ -535,6 +561,9 @@ class RecordingService : Service() {
             liveTranscriptionJob?.join()
 
             val durationMs = (recordedBytes * 1000L) / (WavFileHelper.SAMPLE_RATE * 2L)
+            currentAudioPath?.let { path ->
+                com.scribelocal.app.audio.AudioStorageHelper.finalizePendingRecording(applicationContext, path, durationMs)
+            }
             val capturedLines = RecordingStateHolder.state.value.liveLines
 
             if (meetingId != null) {
