@@ -238,4 +238,52 @@ class MeetingDaoTest {
         assertTrue(dao.observeAllSegments(meetingId).first().isEmpty())
         assertTrue(dao.observeSpeakerLabels(meetingId).first().isEmpty())
     }
+
+    @Test
+    fun reassignSegmentSpeakerUpdatesSegmentLabelAndRunStats() = runTest {
+        val meetingId = "meeting-5"
+        dao.upsertMeeting(
+            MeetingEntity(id = meetingId, title = "Standup", createdAtMs = 1000L, durationMs = 20_000L, audioPath = "/tmp/st.wav")
+        )
+        val run = TranscriptRunEntity(
+            runId = "r-standup",
+            meetingId = meetingId,
+            createdAtMs = 2000L,
+            modelId = "whisper-medium",
+            modelName = "Whisper Medium",
+            languageRequested = "EN + TE",
+            speakerCount = 1,
+            expectedSpeakersRequested = 2
+        )
+        dao.saveNewTranscriptRun(
+            meetingId,
+            run,
+            listOf(
+                TranscriptSegmentEntity(meetingId = meetingId, runId = "r-standup", speakerIndex = 0, startMs = 0, endMs = 5000, text = "Hello everyone"),
+                TranscriptSegmentEntity(meetingId = meetingId, runId = "r-standup", speakerIndex = 0, startMs = 5000, endMs = 9000, text = "Thanks for joining")
+            ),
+            "Hello everyone"
+        )
+
+        val inserted = dao.getSegmentsForRun(meetingId, "r-standup")
+        assertEquals(2, inserted.size)
+
+        // Reassign second segment to a new speaker (index 1, custom name "Priya")
+        dao.reassignSegmentSpeaker(
+            meetingId = meetingId,
+            runId = "r-standup",
+            segmentId = inserted[1].id,
+            newSpeakerIndex = 1,
+            newSpeakerName = "Priya"
+        )
+
+        val updatedSegs = dao.getSegmentsForRun(meetingId, "r-standup")
+        assertEquals(0, updatedSegs[0].speakerIndex)
+        assertEquals(1, updatedSegs[1].speakerIndex)
+        assertEquals(2, dao.getRun("r-standup")!!.speakerCount)
+        assertEquals(2, dao.getRun("r-standup")!!.expectedSpeakersRequested)
+        assertEquals("0:5000,1:4000", dao.getRun("r-standup")!!.speakerTalkTimeSummary)
+        assertEquals(2, dao.getMeeting(meetingId)!!.speakerCount)
+        assertEquals("Priya", dao.observeSpeakerLabels(meetingId).first().first { it.speakerIndex == 1 }.displayName)
+    }
 }

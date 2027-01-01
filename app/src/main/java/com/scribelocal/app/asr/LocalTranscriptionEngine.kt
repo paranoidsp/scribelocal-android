@@ -160,7 +160,8 @@ class LocalTranscriptionEngine(
                 diarizationMs = diarizationMs,
                 totalProcessingMs = totalMs,
                 audioDurationMs = audioDurationMs,
-                silencePercent = 100f
+                silencePercent = 100f,
+                expectedSpeakersRequested = effectiveSettings.expectedSpeakers
             )
             return TranscriptionOutput(run = emptyRun, segments = emptyList())
         }
@@ -281,7 +282,8 @@ class LocalTranscriptionEngine(
             segmentCount = stats.segmentCount,
             languagesBreakdown = stats.languagesBreakdown,
             estimatedConfidencePercent = stats.estimatedConfidencePercent,
-            speakerTalkTimeSummary = stats.speakerTalkTimeSummary
+            speakerTalkTimeSummary = stats.speakerTalkTimeSummary,
+            expectedSpeakersRequested = effectiveSettings.expectedSpeakers
         )
 
         return TranscriptionOutput(run = runEntity, segments = aligned)

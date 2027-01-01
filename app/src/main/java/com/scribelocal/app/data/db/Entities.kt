@@ -65,7 +65,8 @@ data class TranscriptRunEntity(
     val segmentCount: Int = 0,
     val languagesBreakdown: String = "",
     val estimatedConfidencePercent: Int = 0,
-    val speakerTalkTimeSummary: String = "" // format: "0:45200,1:18300"
+    val speakerTalkTimeSummary: String = "", // format: "0:45200,1:18300"
+    val expectedSpeakersRequested: Int = 0 // 0 = Auto, 1..6 = requested speaker count
 )
 
 @Entity(

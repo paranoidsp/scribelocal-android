@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -30,12 +31,15 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
@@ -54,6 +58,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -88,12 +93,15 @@ import com.scribelocal.app.data.db.TranscriptRunEntity
 import com.scribelocal.app.data.db.TranscriptSegmentEntity
 import com.scribelocal.app.data.models.ModelCatalog
 import com.scribelocal.app.data.models.ModelInstallState
+import com.scribelocal.app.data.settings.AppSettings
 import com.scribelocal.app.service.RecordingService
 import com.scribelocal.app.service.TranscriptionService
 import com.scribelocal.app.ui.theme.speakerColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -191,10 +199,12 @@ fun MeetingDetailScreen(
 
     var showRenameTitle by remember { mutableStateOf(false) }
     var editingSpeakerIndex by remember { mutableStateOf<Int?>(null) }
+    var editingSegment by remember { mutableStateOf<TranscriptSegmentEntity?>(null) }
+    var showRunsSheet by remember { mutableStateOf(false) }
     var showRetranscribeDialog by remember { mutableStateOf(false) }
     var showFixSpeakersDialog by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
-    var showStatsExpanded by remember { mutableStateOf(true) }
+    var showStatsExpanded by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     fun buildTranscriptMarkdown(): String {
@@ -362,35 +372,62 @@ fun MeetingDetailScreen(
                 }
             }
 
-            // Feature-flagged Multi-Model Run Switcher
-            if (advancedEnabled && runs.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            // Clean, scannable Run Selector bar (always visible when runs exist)
+            if (currentRun != null && (runs.size > 1 || advancedEnabled)) {
+                val isPreferred = currentRun.runId == meeting?.activeRunId
+                Surface(
+                    tonalElevation = 1.dp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .clickable { showRunsSheet = true }
                 ) {
-                    runs.forEach { run ->
-                        val isPreferred = run.runId == meeting?.activeRunId
-                        FilterChip(
-                            selected = run.runId == effectiveRunId,
-                            onClick = { selectedRunId = run.runId },
-                            label = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isPreferred) "★ ${currentRun.modelName}" else currentRun.modelName,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = formatRunSummaryLine(currentRun),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
                                 Text(
-                                    text = if (isPreferred) "★ ${run.modelName}" else run.modelName,
-                                    maxLines = 1
+                                    text = if (runs.size > 1) "${runs.size} runs" else "Run info",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Switch run",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
-                        )
+                        }
                     }
-                    AssistChip(
-                        onClick = { showRetranscribeDialog = true },
-                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("Run Model") }
-                    )
                 }
+                HorizontalDivider()
             }
 
             if (segments.isEmpty() && meeting?.status != MeetingStatus.TRANSCRIBING) {
@@ -452,7 +489,7 @@ fun MeetingDetailScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                "Tap a speaker to rename. Tap text to jump audio.",
+                                "Tap a speaker to change or rename. Tap text to jump audio.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
@@ -476,7 +513,7 @@ fun MeetingDetailScreen(
                             segment = seg,
                             speakerName = displaySpeaker(seg.speakerIndex),
                             onSpeakerClick = {
-                                if (seg.speakerIndex >= 0) editingSpeakerIndex = seg.speakerIndex
+                                editingSegment = seg
                             },
                             onJumpToTime = {
                                 if (playerPrepared) {
@@ -566,6 +603,314 @@ fun MeetingDetailScreen(
                         shareAudio()
                     }
                 )
+            }
+        }
+    }
+
+    if (showRunsSheet && runs.isNotEmpty()) {
+        ModalBottomSheet(
+            onDismissRequest = { showRunsSheet = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Text(
+                            "Transcript Runs (${runs.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Compare runs by model, languages, and speaker settings",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = {
+                        showRunsSheet = false
+                        showRetranscribeDialog = true
+                    }) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New Run")
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(runs, key = { it.runId }) { run ->
+                        val isViewing = run.runId == effectiveRunId
+                        val isPreferred = run.runId == meeting?.activeRunId
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            border = if (isViewing) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isViewing) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedRunId = run.runId
+                                    showRunsSheet = false
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (isPreferred) "★ ${run.modelName}" else run.modelName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isViewing) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primary
+                                        ) {
+                                            Text(
+                                                "Viewing",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Lang: ${formatRunLanguageLabel(run.languageRequested)}  •  Speakers: ${formatRunSpeakersLabel(run)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "${run.wordCount} words • ${run.segmentCount} turns • ${formatRunTimestamp(run.createdAtMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (!isPreferred || runs.size > 1) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    ) {
+                                        if (!isPreferred) {
+                                            TextButton(
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        app.database.meetingDao().setActiveRun(meetingId, run.runId)
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Set Preferred")
+                                            }
+                                        }
+                                        if (runs.size > 1) {
+                                            TextButton(
+                                                onClick = {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        app.database.meetingDao().deleteRunAndFallback(meetingId, run.runId)
+                                                        if (selectedRunId == run.runId) selectedRunId = null
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Delete")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    editingSegment?.let { seg ->
+        val existingSpeakerIndices = remember(segments, speakerLabels) {
+            (segments.map { it.speakerIndex } + speakerLabels.map { it.speakerIndex })
+                .filter { it >= 0 }
+                .distinct()
+                .sorted()
+                .ifEmpty { listOf(0) }
+        }
+        val nextNewSpeakerIndex = remember(existingSpeakerIndices) {
+            (existingSpeakerIndices.maxOrNull() ?: -1) + 1
+        }
+        var addingNewSpeaker by remember(seg.id) { mutableStateOf(false) }
+        var newSpeakerName by remember(seg.id) { mutableStateOf("Speaker ${nextNewSpeakerIndex + 1}") }
+
+        ModalBottomSheet(
+            onDismissRequest = { editingSegment = null }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 24.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)) {
+                    Text(
+                        "Change Speaker",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "${RecordingService.formatDuration(seg.startMs)} • \"${seg.text}\"",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                HorizontalDivider()
+
+                existingSpeakerIndices.forEach { spkIdx ->
+                    val isCurrent = spkIdx == seg.speakerIndex
+                    val accent = speakerColor(spkIdx)
+                    ListItem(
+                        headlineContent = {
+                            Text(
+                                text = displaySpeaker(spkIdx),
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isCurrent) accent else MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        supportingContent = if (isCurrent) {
+                            { Text("Currently assigned to this turn") }
+                        } else null,
+                        leadingContent = {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(accent)
+                            )
+                        },
+                        trailingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (isCurrent) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = accent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        editingSegment = null
+                                        editingSpeakerIndex = spkIdx
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Edit,
+                                        contentDescription = "Rename ${displaySpeaker(spkIdx)}",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier.clickable {
+                            val targetRunId = seg.runId
+                            scope.launch(Dispatchers.IO) {
+                                app.database.meetingDao().reassignSegmentSpeaker(
+                                    meetingId = meetingId,
+                                    runId = targetRunId,
+                                    segmentId = seg.id,
+                                    newSpeakerIndex = spkIdx
+                                )
+                            }
+                            editingSegment = null
+                        }
+                    )
+                }
+
+                HorizontalDivider()
+                if (!addingNewSpeaker) {
+                    ListItem(
+                        headlineContent = { Text("Assign to new speaker") },
+                        supportingContent = { Text("Create Speaker ${nextNewSpeakerIndex + 1} (or custom name)") },
+                        leadingContent = {
+                            Icon(
+                                Icons.Default.PersonAdd,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        modifier = Modifier.clickable { addingNewSpeaker = true }
+                    )
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 12.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newSpeakerName,
+                            onValueChange = { newSpeakerName = it },
+                            singleLine = true,
+                            label = { Text("New speaker name") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.End,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TextButton(onClick = { addingNewSpeaker = false }) {
+                                Text("Cancel")
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val targetRunId = seg.runId
+                                    val customName = newSpeakerName.trim().takeIf {
+                                        it.isNotBlank() && it != "Speaker ${nextNewSpeakerIndex + 1}"
+                                    }
+                                    scope.launch(Dispatchers.IO) {
+                                        app.database.meetingDao().reassignSegmentSpeaker(
+                                            meetingId = meetingId,
+                                            runId = targetRunId,
+                                            segmentId = seg.id,
+                                            newSpeakerIndex = nextNewSpeakerIndex,
+                                            newSpeakerName = customName
+                                        )
+                                    }
+                                    editingSegment = null
+                                }
+                            ) {
+                                Text("Assign")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -991,4 +1336,42 @@ private fun TranscriptSegmentCard(
             )
         }
     }
+}
+
+private fun formatRunLanguageLabel(raw: String): String {
+    if (raw.isBlank()) return "Auto"
+    val normalized = raw.trim()
+    return if (normalized.contains(",") || normalized.length <= 4) {
+        AppSettings.formatLanguageSummary(normalized)
+    } else {
+        normalized
+    }
+}
+
+private fun formatRunSpeakersLabel(run: TranscriptRunEntity): String {
+    val detected = if (run.speakerCount > 0) "${run.speakerCount}" else "0"
+    val requested = if (run.expectedSpeakersRequested > 0) {
+        "asked ${run.expectedSpeakersRequested}"
+    } else {
+        "Auto"
+    }
+    return "$detected ($requested)"
+}
+
+private fun formatRunSummaryLine(run: TranscriptRunEntity): String {
+    val lang = formatRunLanguageLabel(run.languageRequested)
+    val spk = if (run.speakerCount > 0) {
+        val req = if (run.expectedSpeakersRequested > 0) " (asked ${run.expectedSpeakersRequested})" else ""
+        "${run.speakerCount} spk$req"
+    } else if (run.expectedSpeakersRequested > 0) {
+        "asked ${run.expectedSpeakersRequested} spk"
+    } else {
+        "Auto spk"
+    }
+    val prefix = if (run.isLivePass) "Live • " else ""
+    return "$prefix$lang • $spk • ${run.wordCount} words"
+}
+
+private fun formatRunTimestamp(createdAtMs: Long): String {
+    return SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(createdAtMs))
 }

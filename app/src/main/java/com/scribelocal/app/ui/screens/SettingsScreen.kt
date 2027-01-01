@@ -11,13 +11,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -149,6 +153,15 @@ fun SettingsScreen() {
                                             }
                                         }
                                     },
+                                    leadingIcon = if (selected) {
+                                        {
+                                            androidx.compose.material3.Icon(
+                                                androidx.compose.material.icons.Icons.Default.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
                                     label = { Text("${lang.displayName} (${lang.nativeName})") }
                                 )
                             }
@@ -161,6 +174,15 @@ fun SettingsScreen() {
                                         app.modelManager.ensureRecommendedModelsForLanguage("auto", tier)
                                     }
                                 },
+                                leadingIcon = if (selectedLangs.isEmpty()) {
+                                    {
+                                        androidx.compose.material3.Icon(
+                                            androidx.compose.material.icons.Icons.Default.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
                                 label = { Text("Auto (All)") }
                             )
                         }
@@ -434,6 +456,14 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.7.0
+                        • Tap any speaker badge in a transcript to reassign that turn to another speaker, create a new speaker, or rename a speaker everywhere.
+                        • Simplified Multiple Runs UI: clean run summary bar + Transcript Runs sheet showing model, languages, and speaker settings side-by-side (with one-tap switch, Set Preferred, and Delete).
+                        • Fixed empty top spacing caused by duplicate status bar insets across screens.
+                        • More discoverable "Import Audio" button right alongside "Record" on the Meetings screen.
+                        • Full-height scrollable live transcription while recording, with smart auto-scroll that respects manual scrolling + a "Latest ↓" jump button.
+                        • Checkmarked multi-select language chips in Settings to restrict Whisper transcription to your commonly used languages.
+
                         v1.6.0
                         • ScribeLocal now appears in Android's Share Sheet for audio files — share any recording directly to ScribeLocal to import & transcribe.
                         • Multi-language selection (e.g. English + Telugu) with constrained Whisper decoding to stop misdetections into unrelated languages.

@@ -679,7 +679,7 @@ class RecordingService : Service() {
                         createdAtMs = System.currentTimeMillis(),
                         modelId = currentLiveModelId ?: activeSpec?.id ?: settings.activeAsrModelId,
                         modelName = "${currentLiveModelName ?: activeSpec?.name ?: settings.activeAsrModelId} (Live)",
-                        languageRequested = settings.transcriptionLanguage,
+                        languageRequested = com.scribelocal.app.data.settings.AppSettings.formatLanguageSummary(settings.transcriptionLanguage),
                         isLivePass = true,
                         audioDurationMs = durationMs,
                         speechDurationMs = stats.speechDurationMs,
@@ -690,7 +690,8 @@ class RecordingService : Service() {
                         segmentCount = stats.segmentCount,
                         languagesBreakdown = stats.languagesBreakdown,
                         estimatedConfidencePercent = stats.estimatedConfidencePercent,
-                        speakerTalkTimeSummary = stats.speakerTalkTimeSummary
+                        speakerTalkTimeSummary = stats.speakerTalkTimeSummary,
+                        expectedSpeakersRequested = settings.expectedSpeakers
                     )
                     val snippet = liveEntities.take(2).joinToString(" ") { it.text }.take(180)
                     app.database.meetingDao().saveNewTranscriptRun(

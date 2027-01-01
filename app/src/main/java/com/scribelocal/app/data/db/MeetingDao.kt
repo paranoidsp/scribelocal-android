@@ -143,6 +143,49 @@ interface MeetingDao {
         }
     }
 
+    @Query("SELECT * FROM transcript_segments WHERE meetingId = :meetingId AND runId = :runId ORDER BY startMs ASC")
+    suspend fun getSegmentsForRun(meetingId: String, runId: String): List<TranscriptSegmentEntity>
+
+    @Query("UPDATE transcript_segments SET speakerIndex = :speakerIndex WHERE id = :segmentId")
+    suspend fun updateSegmentSpeaker(segmentId: Long, speakerIndex: Int)
+
+    @Query("UPDATE transcript_runs SET speakerCount = :speakerCount, speakerTalkTimeSummary = :talkTimeSummary WHERE runId = :runId")
+    suspend fun updateRunSpeakerStats(runId: String, speakerCount: Int, talkTimeSummary: String)
+
+    @Query("UPDATE meetings SET speakerCount = :speakerCount WHERE id = :meetingId")
+    suspend fun updateMeetingSpeakerCount(meetingId: String, speakerCount: Int)
+
+    @Transaction
+    suspend fun reassignSegmentSpeaker(
+        meetingId: String,
+        runId: String,
+        segmentId: Long,
+        newSpeakerIndex: Int,
+        newSpeakerName: String? = null
+    ) {
+        updateSegmentSpeaker(segmentId, newSpeakerIndex)
+        if (!newSpeakerName.isNullOrBlank() && newSpeakerIndex >= 0) {
+            upsertSpeakerLabel(SpeakerLabelEntity(meetingId, newSpeakerIndex, newSpeakerName.trim()))
+        }
+        val runSegments = getSegmentsForRun(meetingId, runId)
+        val speakerDurations = linkedMapOf<Int, Long>()
+        for (seg in runSegments) {
+            if (seg.speakerIndex >= 0) {
+                val dur = (seg.endMs - seg.startMs).coerceAtLeast(0L)
+                speakerDurations[seg.speakerIndex] = (speakerDurations[seg.speakerIndex] ?: 0L) + dur
+            }
+        }
+        val distinctCount = speakerDurations.size
+        val summary = speakerDurations.entries
+            .sortedByDescending { it.value }
+            .joinToString(",") { "${it.key}:${it.value}" }
+        updateRunSpeakerStats(runId, distinctCount, summary)
+        val meeting = getMeeting(meetingId)
+        if (meeting != null && (meeting.activeRunId == runId || meeting.activeRunId == null)) {
+            updateMeetingSpeakerCount(meetingId, distinctCount)
+        }
+    }
+
     @Query("SELECT * FROM speaker_labels WHERE meetingId = :meetingId")
     fun observeSpeakerLabels(meetingId: String): Flow<List<SpeakerLabelEntity>>
 

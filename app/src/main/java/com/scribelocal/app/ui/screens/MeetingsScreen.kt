@@ -205,6 +205,8 @@ fun MeetingsScreen(
         }
     }
 
+    val canImport = importStatus == null || importStatus?.startsWith("Import failed") == true
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -217,26 +219,32 @@ fun MeetingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { importLauncher.launch(arrayOf("audio/*")) },
-                        enabled = importStatus == null || importStatus?.startsWith("Import failed") == true
-                    ) {
-                        Icon(Icons.Default.AudioFile, contentDescription = "Import audio file")
-                    }
                 }
             )
         },
         floatingActionButton = {
             if (recordingState.phase == RecordingPhase.IDLE) {
-                ExtendedFloatingActionButton(
-                    onClick = { startRecordingWithPermissionCheck() },
-                    icon = { Icon(Icons.Default.Mic, contentDescription = "Record") },
-                    text = { Text("Record Meeting") },
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ExtendedFloatingActionButton(
+                        onClick = {
+                            if (canImport) importLauncher.launch(arrayOf("audio/*"))
+                        },
+                        icon = { Icon(Icons.Default.AudioFile, contentDescription = "Import Audio") },
+                        text = { Text("Import Audio") },
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    ExtendedFloatingActionButton(
+                        onClick = { startRecordingWithPermissionCheck() },
+                        icon = { Icon(Icons.Default.Mic, contentDescription = "Record") },
+                        text = { Text("Record") },
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                }
             }
         }
     ) { innerPadding ->
@@ -518,10 +526,22 @@ private fun ActiveRecordingCard(
 ) {
     val isPaused = state.phase == RecordingPhase.PAUSED
     val listState = rememberLazyListState()
+    val scrollScope = rememberCoroutineScope()
+    val isNearBottom by androidx.compose.runtime.remember {
+        androidx.compose.runtime.derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            if (total == 0) true
+            else {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= total - 2
+            }
+        }
+    }
 
-    LaunchedEffect(state.liveLines.size) {
-        if (state.liveLines.isNotEmpty()) {
-            listState.animateScrollToItem(state.liveLines.lastIndex)
+    LaunchedEffect(state.liveLines.size, state.livePartialText.isNotBlank()) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (isNearBottom && total > 0) {
+            listState.animateScrollToItem(total - 1)
         }
     }
 
@@ -562,7 +582,7 @@ private fun ActiveRecordingCard(
                 IconButton(onClick = onToggleExpand) {
                     Icon(
                         if (expanded) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
-                        contentDescription = if (expanded) "Collapse live view" else "Expand live view"
+                        contentDescription = if (expanded) "Show meetings list" else "Full-screen live transcript"
                     )
                 }
             }
@@ -578,7 +598,7 @@ private fun ActiveRecordingCard(
 
             Spacer(Modifier.height(12.dp))
 
-            // Live On-Screen Transcript Box
+            // Live On-Screen Transcript Box (full-height scrollable when expanded)
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -589,76 +609,111 @@ private fun ActiveRecordingCard(
                 } else {
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 140.dp, max = 260.dp)
+                        .heightIn(min = 200.dp, max = 320.dp)
                 }
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        text = state.liveStatus.ifBlank { "Live Transcript" },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = state.liveStatus.ifBlank { "Live Transcript" },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
 
-                    if (state.liveLines.isEmpty() && state.livePartialText.isBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = expanded)
-                                .padding(vertical = 20.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                "Speak naturally — live captions appear here as you talk.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            items(state.liveLines, key = { it.id }) { line ->
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        if (line.speakerIndex >= 0) {
-                                            val spkColor = com.scribelocal.app.ui.theme.speakerColor(line.speakerIndex)
+                        if (state.liveLines.isEmpty() && state.livePartialText.isBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "Speak naturally — live captions appear here as you talk.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                state = listState,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(bottom = 28.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                            ) {
+                                items(state.liveLines, key = { it.id }) { line ->
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            if (line.speakerIndex >= 0) {
+                                                val spkColor = com.scribelocal.app.ui.theme.speakerColor(line.speakerIndex)
+                                                Text(
+                                                    text = "Speaker ${line.speakerIndex + 1}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = spkColor
+                                                )
+                                            }
                                             Text(
-                                                text = "Speaker ${line.speakerIndex + 1}",
+                                                text = RecordingService.formatDuration(line.startMs),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = spkColor
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
                                         Text(
-                                            text = RecordingService.formatDuration(line.startMs),
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = line.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                                if (state.livePartialText.isNotBlank()) {
+                                    item(key = "live_partial") {
+                                        Text(
+                                            text = "${state.livePartialText}…",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    Text(
-                                        text = line.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
                                 }
                             }
-                            if (state.livePartialText.isNotBlank()) {
-                                item(key = "live_partial") {
-                                    Text(
-                                        text = "${state.livePartialText}…",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                        }
+                    }
+
+                    if (!isNearBottom && state.liveLines.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                                .clickable {
+                                    val total = listState.layoutInfo.totalItemsCount
+                                    if (total > 0) {
+                                        scrollScope.launch {
+                                            listState.animateScrollToItem(total - 1)
+                                        }
+                                    }
                                 }
-                            }
+                        ) {
+                            Text(
+                                text = "Latest ↓",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }
