@@ -91,11 +91,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun MeetingsScreen(
     onOpenMeeting: (String) -> Unit,
-    onOpenModelsTab: () -> Unit
+    onOpenModelsTab: () -> Unit,
+    sharedAudioUri: android.net.Uri? = null,
+    onConsumeSharedAudio: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as ScribeLocalApp
@@ -109,6 +111,7 @@ fun MeetingsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var expandLiveTranscript by remember { mutableStateOf(false) }
     var importStatus by remember { mutableStateOf<String?>(null) }
+    var showQuickSetupDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(recordingState.phase) {
         if (recordingState.phase == RecordingPhase.IDLE) {
@@ -121,10 +124,7 @@ fun MeetingsScreen(
     } ?: false
     val downloadingEntry = modelStates.entries.firstOrNull { it.value is ModelInstallState.Downloading }
 
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun importAudioUri(uri: android.net.Uri) {
         scope.launch {
             importStatus = "Importing & converting audio to 16 kHz WAV…"
             try {
@@ -155,6 +155,19 @@ fun MeetingsScreen(
                 importStatus = "Import failed: ${e.message ?: "unsupported audio"}"
             }
         }
+    }
+
+    LaunchedEffect(sharedAudioUri) {
+        if (sharedAudioUri != null) {
+            onConsumeSharedAudio()
+            importAudioUri(sharedAudioUri)
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) importAudioUri(uri)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -252,6 +265,39 @@ fun MeetingsScreen(
                 contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (settings != null && recordingState.phase == RecordingPhase.IDLE) {
+                    item(key = "quick_setup_bar") {
+                        val s = settings!!
+                        val langLabel = com.scribelocal.app.data.settings.AppSettings.formatLanguageSummary(s.transcriptionLanguage)
+                        val spkLabel = if (s.expectedSpeakers == 0) "Auto speakers" else "${s.expectedSpeakers} speakers"
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            tonalElevation = 2.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showQuickSetupDialog = true }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    "$langLabel  •  $spkLabel",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    "Change",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (importStatus != null) {
                     item(key = "import_banner") {
                         Card(
@@ -390,6 +436,73 @@ fun MeetingsScreen(
                 }
             }
         }
+    }
+
+    if (showQuickSetupDialog && settings != null) {
+        val currentSettings = settings!!
+        var pickedLangs by remember(currentSettings) { mutableStateOf(currentSettings.selectedLanguages) }
+        var pickedSpeakers by remember(currentSettings) { mutableStateOf(currentSettings.expectedSpeakers) }
+        val langChoices = com.scribelocal.app.data.models.ModelCatalog.supportedLanguages.filter { it.code != "auto" }
+
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showQuickSetupDialog = false },
+            title = { Text("Meeting Languages & Speakers") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Expected Languages (select 1 or more)", style = MaterialTheme.typography.labelLarge)
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        langChoices.forEach { lang ->
+                            val selected = lang.code in pickedLangs
+                            androidx.compose.material3.FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    pickedLangs = if (selected) pickedLangs - lang.code else pickedLangs + lang.code
+                                },
+                                label = { Text("${lang.displayName} (${lang.nativeName})") }
+                            )
+                        }
+                    }
+                    Text(
+                        when (pickedLangs.size) {
+                            0 -> "Auto-detect across all Whisper languages."
+                            1 -> "Locked to ${com.scribelocal.app.data.settings.AppSettings.formatLanguageSummary(pickedLangs.first())} for highest accuracy."
+                            else -> "Constrained to ${pickedLangs.joinToString(" + ") { it.uppercase() }} — prevents drift into unrelated languages."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Text("Number of Speakers", style = MaterialTheme.typography.labelLarge)
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0, 1, 2, 3, 4, 5, 6).forEach { count ->
+                            androidx.compose.material3.FilterChip(
+                                selected = pickedSpeakers == count,
+                                onClick = { pickedSpeakers = count },
+                                label = { Text(if (count == 0) "Auto" else "$count") }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    scope.launch {
+                        app.settingsRepository.setSelectedLanguages(pickedLangs)
+                        app.settingsRepository.setExpectedSpeakers(pickedSpeakers)
+                    }
+                    showQuickSetupDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { showQuickSetupDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

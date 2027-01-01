@@ -699,8 +699,13 @@ fun MeetingDetailScreen(
                     ?: installedAsr.firstOrNull()?.id
             )
         }
-        var selectedLang by remember { mutableStateOf(settings?.transcriptionLanguage ?: "en") }
-        var selectedSpeakers by remember { mutableIntStateOf(settings?.expectedSpeakers ?: 0) }
+        var selectedLangs by remember {
+            mutableStateOf(settings?.selectedLanguages ?: listOf("en"))
+        }
+        var selectedSpeakers by remember {
+            mutableIntStateOf(settings?.expectedSpeakers ?: 0)
+        }
+        val langChoices = ModelCatalog.supportedLanguages.filter { it.code != "auto" }
 
         AlertDialog(
             onDismissRequest = { showRetranscribeDialog = false },
@@ -728,20 +733,21 @@ fun MeetingDetailScreen(
 
                         val chosenSpec = selectedModelId?.let { ModelCatalog.findById(it) }
                         if (chosenSpec?.supportsLanguageSelection == true) {
-                            Spacer(Modifier.height(6.dp))
-                            Text("Language", style = MaterialTheme.typography.labelLarge)
-                            ModelCatalog.supportedLanguages.forEach { lang ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { selectedLang = lang.code }
-                                ) {
-                                    RadioButton(
-                                        selected = selectedLang == lang.code,
-                                        onClick = { selectedLang = lang.code }
+                            Spacer(Modifier.height(4.dp))
+                            Text("Languages (select 1 or more)", style = MaterialTheme.typography.labelLarge)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                            ) {
+                                langChoices.forEach { lang ->
+                                    val isSel = lang.code in selectedLangs
+                                    FilterChip(
+                                        selected = isSel,
+                                        onClick = {
+                                            selectedLangs = if (isSel) selectedLangs - lang.code else selectedLangs + lang.code
+                                        },
+                                        label = { Text(lang.displayName) }
                                     )
-                                    Text("${lang.displayName} (${lang.nativeName})")
                                 }
                             }
                         }
@@ -766,11 +772,12 @@ fun MeetingDetailScreen(
             confirmButton = {
                 if (installedAsr.isNotEmpty() && selectedModelId != null) {
                     TextButton(onClick = {
+                        val encodedLang = if (selectedLangs.isEmpty()) "auto" else selectedLangs.joinToString(",")
                         TranscriptionService.start(
                             context = context,
                             meetingId = meetingId,
                             overrideModelId = selectedModelId,
-                            overrideLanguage = selectedLang,
+                            overrideLanguage = encodedLang,
                             overrideExpectedSpeakers = selectedSpeakers
                         )
                         showRetranscribeDialog = false

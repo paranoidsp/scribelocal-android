@@ -93,10 +93,21 @@ class LocalTranscriptionEngine(
             throw IllegalStateException("Model '${modelSpec.name}' is not downloaded. Download it in the Models tab first.")
         }
 
-        val effectiveLanguage = if (modelSpec.supportsLanguageSelection) {
+        val rawLangSpec = if (modelSpec.supportsLanguageSelection) {
             overrideLanguage ?: settings.transcriptionLanguage
         } else {
             modelSpec.languages.firstOrNull() ?: "English"
+        }
+        val allowedLangs = if (modelSpec.supportsLanguageSelection) {
+            AppSettings.parseLanguageList(rawLangSpec)
+        } else {
+            emptyList()
+        }
+        // Single selected language -> lock Whisper directly; 2+ selected -> auto-detect constrained to allowedLangs
+        val primaryRecognizerLang = when {
+            !modelSpec.supportsLanguageSelection -> "en"
+            allowedLangs.size == 1 -> allowedLangs.first()
+            else -> "auto"
         }
 
         if (shouldYield()) throw TranscriptionYieldedException()
@@ -131,7 +142,7 @@ class LocalTranscriptionEngine(
             buildTurnWindows(diarizationTurns, audioDurationMs)
         } else {
             onProgress(10, "Detecting speech segments…")
-            extractSpeechWindows(audioPath, settings.numThreads, audioDurationMs)
+            extractSpeechWindows(audioPath, effectiveSettings.numThreads, audioDurationMs)
         }
         val vadMs = System.currentTimeMillis() - vadStart
 
@@ -143,7 +154,7 @@ class LocalTranscriptionEngine(
                 createdAtMs = System.currentTimeMillis(),
                 modelId = modelSpec.id,
                 modelName = modelSpec.name,
-                languageRequested = effectiveLanguage,
+                languageRequested = AppSettings.formatLanguageSummary(rawLangSpec),
                 isLivePass = false,
                 vadMs = vadMs,
                 diarizationMs = diarizationMs,
@@ -158,11 +169,12 @@ class LocalTranscriptionEngine(
 
         onProgress(38, "Loading ${modelSpec.name}…")
         val loadStart = System.currentTimeMillis()
-        val recognizer = buildOfflineRecognizer(modelSpec, effectiveLanguage, settings.numThreads)
+        val recognizer = buildOfflineRecognizer(modelSpec, primaryRecognizerLang, effectiveSettings.numThreads)
         val modelLoadMs = System.currentTimeMillis() - loadStart
 
         val rawPieces = mutableListOf<RawTranscriptPiece>()
         val detectedLangs = mutableListOf<String>()
+        val fallbackRecognizers = mutableMapOf<String, OfflineRecognizer>()
         val decodeStart = System.currentTimeMillis()
 
         try {
@@ -181,37 +193,70 @@ class LocalTranscriptionEngine(
                 val samples = WavFileHelper.readFloatWindow(context, audioPath, startSample, numSamples)
                 if (samples.isEmpty()) continue
 
+                var text: String
+                var detectedLang: String
                 val stream = recognizer.createStream()
                 try {
                     stream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
                     recognizer.decode(stream)
                     val result = recognizer.getResult(stream)
-                    val text = result.text.trim()
-                    if (result.lang.isNotBlank()) {
-                        detectedLangs.add(result.lang)
-                    }
-                    if (text.isNotEmpty()) {
-                        rawPieces.add(RawTranscriptPiece(win.startMs, win.endMs, text, win.speakerHint))
-                    }
+                    text = result.text.trim()
+                    detectedLang = result.lang.trim().lowercase()
                 } finally {
                     stream.release()
                 }
+
+                // If user constrained Whisper to specific languages (e.g. English + Telugu) and auto-detect
+                // drifted into an unselected language (e.g. Urdu, Tamil, Welsh), re-decode with the closest allowed language.
+                if (modelSpec.architecture == AsrArchitecture.WHISPER && allowedLangs.size >= 2) {
+                    val constrainedLang = resolveConstrainedLanguage(detectedLang, allowedLangs)
+                    if (constrainedLang != null && constrainedLang != detectedLang) {
+                        val lockedRec = fallbackRecognizers.getOrPut(constrainedLang) {
+                            buildOfflineRecognizer(modelSpec, constrainedLang, effectiveSettings.numThreads)
+                        }
+                        val retryStream = lockedRec.createStream()
+                        try {
+                            retryStream.acceptWaveform(samples, WavFileHelper.SAMPLE_RATE)
+                            lockedRec.decode(retryStream)
+                            val retryText = lockedRec.getResult(retryStream).text.trim()
+                            if (retryText.isNotEmpty()) {
+                                text = retryText
+                                detectedLang = constrainedLang
+                            }
+                        } finally {
+                            retryStream.release()
+                        }
+                    }
+                }
+
+                if (detectedLang.isNotBlank()) {
+                    detectedLangs.add(detectedLang)
+                }
+                if (text.isNotEmpty()) {
+                    rawPieces.add(RawTranscriptPiece(win.startMs, win.endMs, text, win.speakerHint))
+                }
             }
         } finally {
+            fallbackRecognizers.values.forEach { runCatching { it.release() } }
             recognizer.release()
         }
         val asrDecodeMs = System.currentTimeMillis() - decodeStart
-
         onProgress(95, "Aligning speakers & computing stats…")
         val aligned = alignAndMerge(meetingId, runId, rawPieces, diarizationTurns)
         val totalProcessingMs = System.currentTimeMillis() - totalStartMs
+
+        val langDisplay = if (modelSpec.supportsLanguageSelection) {
+            AppSettings.formatLanguageSummary(rawLangSpec)
+        } else {
+            rawLangSpec
+        }
 
         val stats = TranscriptStatsAnalyzer.analyze(
             segments = aligned,
             audioDurationMs = audioDurationMs,
             detectedLangTags = detectedLangs,
             diarizationConfidences = diarizationTurns.map { it.confidence },
-            fallbackLanguage = effectiveLanguage
+            fallbackLanguage = langDisplay
         )
 
         val runEntity = TranscriptRunEntity(
@@ -220,7 +265,7 @@ class LocalTranscriptionEngine(
             createdAtMs = System.currentTimeMillis(),
             modelId = modelSpec.id,
             modelName = modelSpec.name,
-            languageRequested = effectiveLanguage,
+            languageRequested = langDisplay,
             isLivePass = false,
             vadMs = vadMs,
             modelLoadMs = modelLoadMs,
@@ -554,6 +599,32 @@ class LocalTranscriptionEngine(
                 offset = end
             }
             return parts
+        }
+
+        /**
+         * Maps Whisper's unconstrained detected language tag into the user's selected language set.
+         * Handles common Indic misclassifications (e.g. Urdu/Nepali/Marathi -> Hindi/Sanskrit;
+         * Kannada/Tamil/Malayalam -> Telugu) and falls back to the primary selected language.
+         */
+        internal fun resolveConstrainedLanguage(
+            detectedLang: String,
+            allowedLangs: List<String>
+        ): String? {
+            if (allowedLangs.isEmpty()) return null
+            val norm = detectedLang.trim().lowercase()
+            if (norm in allowedLangs) return norm
+
+            val indoAryanConfusions = setOf("ur", "pa", "ne", "mr", "gu", "bn", "sd")
+            val dravidianConfusions = setOf("kn", "ta", "ml", "si")
+
+            if (norm in indoAryanConfusions) {
+                if ("hi" in allowedLangs) return "hi"
+                if ("sa" in allowedLangs) return "sa"
+            }
+            if (norm in dravidianConfusions) {
+                if ("te" in allowedLangs) return "te"
+            }
+            return allowedLangs.first()
         }
 
         internal fun alignAndMerge(

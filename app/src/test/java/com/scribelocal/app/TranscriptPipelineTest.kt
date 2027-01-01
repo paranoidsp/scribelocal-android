@@ -164,4 +164,20 @@ class TranscriptPipelineTest {
         )
         assertEquals("parakeet-tdt-0.6b-v2-int8", fallbackPick?.id)
     }
+
+    @Test
+    fun constrainedLanguageResolverMapsIndicConfusionsAndFallbacks() {
+        val enTe = listOf("en", "te")
+        assertEquals("en", LocalTranscriptionEngine.resolveConstrainedLanguage("en", enTe))
+        assertEquals("te", LocalTranscriptionEngine.resolveConstrainedLanguage("te", enTe))
+        assertEquals("te", LocalTranscriptionEngine.resolveConstrainedLanguage("ml", enTe))
+        assertEquals("te", LocalTranscriptionEngine.resolveConstrainedLanguage("ta", enTe))
+        assertEquals("en", LocalTranscriptionEngine.resolveConstrainedLanguage("cy", enTe))
+
+        val enHi = listOf("en", "hi")
+        assertEquals("hi", LocalTranscriptionEngine.resolveConstrainedLanguage("ur", enHi))
+
+        assertEquals(listOf("en", "te"), com.scribelocal.app.data.settings.AppSettings.parseLanguageList("en, te"))
+        assertEquals("English + Telugu", com.scribelocal.app.data.settings.AppSettings.formatLanguageSummary("en,te"))
+    }
 }

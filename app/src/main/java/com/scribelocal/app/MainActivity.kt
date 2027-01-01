@@ -1,5 +1,8 @@
 package com.scribelocal.app
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,6 +18,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -30,14 +34,43 @@ import com.scribelocal.app.ui.screens.MeetingsScreen
 import com.scribelocal.app.ui.screens.ModelsScreen
 import com.scribelocal.app.ui.screens.SettingsScreen
 import com.scribelocal.app.ui.theme.ScribeLocalTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+
+    private val incomingSharedAudioUri = MutableStateFlow<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
         enableEdgeToEdge()
         setContent {
             ScribeLocalTheme {
-                ScribeLocalRoot()
+                val sharedUri by incomingSharedAudioUri.collectAsState()
+                ScribeLocalRoot(
+                    sharedAudioUri = sharedUri,
+                    onConsumeSharedAudio = { incomingSharedAudioUri.value = null }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("audio/") == true) {
+            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (uri != null) {
+                incomingSharedAudioUri.value = uri
             }
         }
     }
@@ -50,7 +83,10 @@ private enum class TopTab(val route: String, val label: String, val icon: ImageV
 }
 
 @Composable
-private fun ScribeLocalRoot() {
+private fun ScribeLocalRoot(
+    sharedAudioUri: Uri?,
+    onConsumeSharedAudio: () -> Unit
+) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -96,7 +132,9 @@ private fun ScribeLocalRoot() {
                             launchSingleTop = true
                             restoreState = true
                         }
-                    }
+                    },
+                    sharedAudioUri = sharedAudioUri,
+                    onConsumeSharedAudio = onConsumeSharedAudio
                 )
             }
             composable(TopTab.MODELS.route) {

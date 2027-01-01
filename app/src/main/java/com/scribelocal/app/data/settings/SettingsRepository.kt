@@ -18,7 +18,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class AppSettings(
     val activeAsrModelId: String = ModelCatalog.DEFAULT_ASR_MODEL_ID,
-    val transcriptionLanguage: String = "en", // "auto", "en", "hi", "te", "sa"
+    val transcriptionLanguage: String = "en", // single ("en") or comma-separated ("en,te") or "auto"
     val memoryProfile: String = "auto", // "auto", "low", "standard", "high"
     val effectiveMemoryTier: ModelCatalog.DeviceMemoryTier = ModelCatalog.DeviceMemoryTier.STANDARD,
     val enableLiveTranscript: Boolean = true,
@@ -27,7 +27,31 @@ data class AppSettings(
     val autoTranscribeAfterRecording: Boolean = true,
     val numThreads: Int = 4,
     val enableAdvancedStats: Boolean = false
-)
+) {
+    val selectedLanguages: List<String>
+        get() = parseLanguageList(transcriptionLanguage)
+
+    companion object {
+        fun parseLanguageList(raw: String?): List<String> {
+            if (raw.isNullOrBlank() || raw == "auto") return emptyList()
+            return raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() && it != "auto" }.distinct()
+        }
+
+        fun formatLanguageSummary(raw: String?): String {
+            val langs = parseLanguageList(raw)
+            if (langs.isEmpty()) return "Auto (all)"
+            return langs.joinToString(" + ") { code ->
+                when (code) {
+                    "en" -> "English"
+                    "hi" -> "Hindi"
+                    "te" -> "Telugu"
+                    "sa" -> "Sanskrit"
+                    else -> code.uppercase()
+                }
+            }
+        }
+    }
+}
 
 class SettingsRepository(private val context: Context) {
 
@@ -102,6 +126,12 @@ class SettingsRepository(private val context: Context) {
             prefs.remove(Keys.ENABLE_LIVE_TRANSCRIPT)
             prefs.remove(Keys.AUTO_TRANSCRIBE)
         }
+    }
+
+    suspend fun setSelectedLanguages(languages: List<String>) {
+        val clean = languages.map { it.trim().lowercase() }.filter { it.isNotEmpty() && it != "auto" }.distinct()
+        val encoded = if (clean.isEmpty()) "auto" else clean.joinToString(",")
+        context.dataStore.edit { it[Keys.TRANSCRIPTION_LANGUAGE] = encoded }
     }
 
     suspend fun setEnableLiveTranscript(enabled: Boolean) {

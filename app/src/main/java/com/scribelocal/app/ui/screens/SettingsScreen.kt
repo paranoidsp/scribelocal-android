@@ -102,46 +102,67 @@ fun SettingsScreen() {
             }
 
             item(key = "language_card") {
+                val selectedLangs = settings.selectedLanguages
+                val langChoices = ModelCatalog.supportedLanguages.filter { it.code != "auto" }
                 Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "Transcription Language (Whisper Models)",
+                            "Meeting Languages (Whisper Models)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Used when transcribing with multilingual Whisper models (English, Hindi, Telugu, Sanskrit). Parakeet v2 is English-only.",
+                            when (selectedLangs.size) {
+                                0 -> "Unconstrained auto-detect across all 99 Whisper languages."
+                                1 -> "Locked to ${AppSettings.formatLanguageSummary(settings.transcriptionLanguage)} — highest accuracy, no language-detection drift."
+                                else -> "Constrained bilingual mode (${AppSettings.formatLanguageSummary(settings.transcriptionLanguage)}) — keeps Whisper inside your selected languages and blocks unrelated misdetections."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(Modifier.height(8.dp))
-                        ModelCatalog.supportedLanguages.forEach { lang ->
-                            val selectLanguage = {
-                                scope.launch {
-                                    app.settingsRepository.setTranscriptionLanguage(lang.code)
-                                    val tier = settings.effectiveMemoryTier
-                                    val currentActive = ModelCatalog.findById(settings.activeAsrModelId)
-                                    if (lang.code != "en" && currentActive?.supportsLanguageSelection != true) {
-                                        app.settingsRepository.setActiveAsrModel(
-                                            ModelCatalog.defaultActiveModelIdForLanguage(lang.code, tier)
-                                        )
-                                    }
-                                    app.modelManager.ensureRecommendedModelsForLanguage(lang.code, tier)
-                                }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { selectLanguage() }
-                            ) {
-                                RadioButton(
-                                    selected = settings.transcriptionLanguage == lang.code,
-                                    onClick = { selectLanguage() }
+                        Spacer(Modifier.height(10.dp))
+                        @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            langChoices.forEach { lang ->
+                                val selected = lang.code in selectedLangs
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        val updated = if (selected) selectedLangs - lang.code else selectedLangs + lang.code
+                                        scope.launch {
+                                            app.settingsRepository.setSelectedLanguages(updated)
+                                            val hasNonEnglish = updated.isEmpty() || updated.any { it != "en" }
+                                            if (hasNonEnglish) {
+                                                val tier = settings.effectiveMemoryTier
+                                                val currentActive = ModelCatalog.findById(settings.activeAsrModelId)
+                                                val triggerLang = updated.firstOrNull { it != "en" } ?: "auto"
+                                                if (currentActive?.supportsLanguageSelection != true) {
+                                                    app.settingsRepository.setActiveAsrModel(
+                                                        ModelCatalog.defaultActiveModelIdForLanguage(triggerLang, tier)
+                                                    )
+                                                }
+                                                app.modelManager.ensureRecommendedModelsForLanguage(triggerLang, tier)
+                                            }
+                                        }
+                                    },
+                                    label = { Text("${lang.displayName} (${lang.nativeName})") }
                                 )
-                                Text("${lang.displayName} (${lang.nativeName})")
                             }
+                            FilterChip(
+                                selected = selectedLangs.isEmpty(),
+                                onClick = {
+                                    scope.launch {
+                                        app.settingsRepository.setSelectedLanguages(emptyList())
+                                        val tier = settings.effectiveMemoryTier
+                                        app.modelManager.ensureRecommendedModelsForLanguage("auto", tier)
+                                    }
+                                },
+                                label = { Text("Auto (All)") }
+                            )
                         }
                     }
                 }
@@ -413,6 +434,11 @@ fun SettingsScreen() {
                 ) {
                     Text(
                         """
+                        v1.6.0
+                        • ScribeLocal now appears in Android's Share Sheet for audio files — share any recording directly to ScribeLocal to import & transcribe.
+                        • Multi-language selection (e.g. English + Telugu) with constrained Whisper decoding to stop misdetections into unrelated languages.
+                        • Quick Languages + Expected Speakers picker right on the Meetings screen and in the Re-transcribe dialog.
+
                         v1.5.1
                         • Added "Fix Speakers" button on Meeting Detail and Expected Speakers picker in Re-transcribe so you can correct the speaker count and re-diarize any meeting to fit the exact number of speakers.
 

@@ -308,7 +308,12 @@ class RecordingService : Service() {
 
         currentLiveModelId = spec.id
         currentLiveModelName = spec.name
-        val effectiveLang = if (spec.supportsLanguageSelection) settings.transcriptionLanguage else "en"
+        val selectedLangs = settings.selectedLanguages
+        val effectiveLang = when {
+            !spec.supportsLanguageSelection -> "en"
+            selectedLangs.size == 1 -> selectedLangs.first()
+            else -> "auto"
+        }
         val isFastPreview = spec.id != settings.activeAsrModelId
         RecordingStateHolder.transform {
             it.copy(liveStatus = "Loading ${spec.name}${if (isFastPreview) " (fast live)" else ""}…")
