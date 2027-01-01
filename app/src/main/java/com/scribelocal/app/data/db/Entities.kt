@@ -27,7 +27,45 @@ data class MeetingEntity(
     val modelUsed: String? = null,
     val languageUsed: String? = null,
     val speakerCount: Int = 0,
-    val summarySnippet: String = ""
+    val summarySnippet: String = "",
+    val activeRunId: String? = null
+)
+
+@Entity(
+    tableName = "transcript_runs",
+    foreignKeys = [
+        ForeignKey(
+            entity = MeetingEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["meetingId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("meetingId")]
+)
+data class TranscriptRunEntity(
+    @PrimaryKey val runId: String,
+    val meetingId: String,
+    val createdAtMs: Long,
+    val modelId: String,
+    val modelName: String,
+    val languageRequested: String,
+    val isLivePass: Boolean = false,
+    val vadMs: Long = 0L,
+    val modelLoadMs: Long = 0L,
+    val asrDecodeMs: Long = 0L,
+    val diarizationMs: Long = 0L,
+    val totalProcessingMs: Long = 0L,
+    val audioDurationMs: Long = 0L,
+    val speechDurationMs: Long = 0L,
+    val silencePercent: Float = 0f,
+    val speakerCount: Int = 0,
+    val wordCount: Int = 0,
+    val charCount: Int = 0,
+    val segmentCount: Int = 0,
+    val languagesBreakdown: String = "",
+    val estimatedConfidencePercent: Int = 0,
+    val speakerTalkTimeSummary: String = "" // format: "0:45200,1:18300"
 )
 
 @Entity(
@@ -40,11 +78,12 @@ data class MeetingEntity(
             onDelete = ForeignKey.CASCADE
         )
     ],
-    indices = [Index("meetingId")]
+    indices = [Index("meetingId"), Index("runId")]
 )
 data class TranscriptSegmentEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val meetingId: String,
+    val runId: String = "legacy",
     val speakerIndex: Int, // -1 if diarization not run, 0..N-1 for detected speakers
     val startMs: Long,
     val endMs: Long,

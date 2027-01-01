@@ -252,6 +252,33 @@ fun SettingsScreen() {
                             valueRange = 1f..8f,
                             steps = 6
                         )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Advanced Stats & Multi-Model Compare",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Experimental: Keep multiple model transcripts per meeting and view stage timings, silence %, languages, and confidence stats.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.enableAdvancedStats,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { app.settingsRepository.setEnableAdvancedStats(enabled) }
+                                }
+                            )
+                        }
                     }
                 }
             }

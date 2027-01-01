@@ -44,28 +44,40 @@ interface MeetingDao {
     @Query("DELETE FROM meetings WHERE id = :meetingId")
     suspend fun deleteMeeting(meetingId: String)
 
-    @Query("SELECT * FROM transcript_segments WHERE meetingId = :meetingId ORDER BY startMs ASC")
-    fun observeSegments(meetingId: String): Flow<List<TranscriptSegmentEntity>>
+    // --- Runs (multi-model transcript versions) ---
+
+    @Query("SELECT * FROM transcript_runs WHERE meetingId = :meetingId ORDER BY createdAtMs DESC")
+    fun observeRuns(meetingId: String): Flow<List<TranscriptRunEntity>>
+
+    @Query("SELECT * FROM transcript_runs WHERE runId = :runId")
+    suspend fun getRun(runId: String): TranscriptRunEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRun(run: TranscriptRunEntity)
+
+    @Query("DELETE FROM transcript_runs WHERE runId = :runId")
+    suspend fun deleteRun(runId: String)
+
+    @Query("DELETE FROM transcript_segments WHERE runId = :runId")
+    suspend fun deleteSegmentsForRun(runId: String)
+
+    @Query("SELECT * FROM transcript_segments WHERE meetingId = :meetingId AND runId = :runId ORDER BY startMs ASC")
+    fun observeSegmentsForRun(meetingId: String, runId: String): Flow<List<TranscriptSegmentEntity>>
 
     @Query("SELECT * FROM transcript_segments WHERE meetingId = :meetingId ORDER BY startMs ASC")
-    suspend fun getSegments(meetingId: String): List<TranscriptSegmentEntity>
-
-    @Query("DELETE FROM transcript_segments WHERE meetingId = :meetingId")
-    suspend fun deleteSegmentsForMeeting(meetingId: String)
+    fun observeAllSegments(meetingId: String): Flow<List<TranscriptSegmentEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSegments(segments: List<TranscriptSegmentEntity>)
 
     @Transaction
-    suspend fun replaceTranscript(
+    suspend fun saveNewTranscriptRun(
         meetingId: String,
+        run: TranscriptRunEntity,
         segments: List<TranscriptSegmentEntity>,
-        modelUsed: String,
-        languageUsed: String,
-        speakerCount: Int,
         snippet: String
     ) {
-        deleteSegmentsForMeeting(meetingId)
+        insertRun(run)
         insertSegments(segments)
         val existing = getMeeting(meetingId) ?: return
         upsertMeeting(
@@ -74,12 +86,33 @@ interface MeetingDao {
                 progressPercent = 100,
                 progressStage = "Done",
                 errorMessage = null,
-                modelUsed = modelUsed,
-                languageUsed = languageUsed,
-                speakerCount = speakerCount,
-                summarySnippet = snippet
+                modelUsed = run.modelName,
+                languageUsed = run.languageRequested,
+                speakerCount = run.speakerCount,
+                summarySnippet = snippet,
+                activeRunId = run.runId
             )
         )
+    }
+
+    @Transaction
+    suspend fun setActiveRun(meetingId: String, runId: String) {
+        val run = getRun(runId) ?: return
+        val existing = getMeeting(meetingId) ?: return
+        upsertMeeting(
+            existing.copy(
+                activeRunId = run.runId,
+                modelUsed = run.modelName,
+                languageUsed = run.languageRequested,
+                speakerCount = run.speakerCount
+            )
+        )
+    }
+
+    @Transaction
+    suspend fun deleteRunAndFallback(meetingId: String, runId: String) {
+        deleteSegmentsForRun(runId)
+        deleteRun(runId)
     }
 
     @Query("SELECT * FROM speaker_labels WHERE meetingId = :meetingId")

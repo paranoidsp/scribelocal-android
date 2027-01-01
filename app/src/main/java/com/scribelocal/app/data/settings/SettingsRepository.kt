@@ -22,7 +22,8 @@ data class AppSettings(
     val enableDiarization: Boolean = true,
     val expectedSpeakers: Int = 0, // 0 = auto-detect
     val autoTranscribeAfterRecording: Boolean = true,
-    val numThreads: Int = 4
+    val numThreads: Int = 4,
+    val enableAdvancedStats: Boolean = false
 )
 
 class SettingsRepository(private val context: Context) {
@@ -35,6 +36,7 @@ class SettingsRepository(private val context: Context) {
         val EXPECTED_SPEAKERS = intPreferencesKey("expected_speakers")
         val AUTO_TRANSCRIBE = booleanPreferencesKey("auto_transcribe")
         val NUM_THREADS = intPreferencesKey("num_threads")
+        val ENABLE_ADVANCED_STATS = booleanPreferencesKey("enable_advanced_stats")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -46,7 +48,8 @@ class SettingsRepository(private val context: Context) {
             enableDiarization = prefs[Keys.ENABLE_DIARIZATION] ?: true,
             expectedSpeakers = prefs[Keys.EXPECTED_SPEAKERS] ?: 0,
             autoTranscribeAfterRecording = prefs[Keys.AUTO_TRANSCRIBE] ?: true,
-            numThreads = prefs[Keys.NUM_THREADS] ?: defaultThreads
+            numThreads = prefs[Keys.NUM_THREADS] ?: defaultThreads,
+            enableAdvancedStats = prefs[Keys.ENABLE_ADVANCED_STATS] ?: false
         )
     }
 
@@ -78,5 +81,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setNumThreads(threads: Int) {
         context.dataStore.edit { it[Keys.NUM_THREADS] = threads.coerceIn(1, 8) }
+    }
+
+    suspend fun setEnableAdvancedStats(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ENABLE_ADVANCED_STATS] = enabled }
     }
 }

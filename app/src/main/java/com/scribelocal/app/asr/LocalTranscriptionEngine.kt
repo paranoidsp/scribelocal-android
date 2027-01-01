@@ -17,6 +17,7 @@ import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import com.scribelocal.app.audio.WavFileHelper
+import com.scribelocal.app.data.db.TranscriptRunEntity
 import com.scribelocal.app.data.db.TranscriptSegmentEntity
 import com.scribelocal.app.data.models.AsrArchitecture
 import com.scribelocal.app.data.models.ModelCatalog
@@ -24,14 +25,13 @@ import com.scribelocal.app.data.models.ModelManager
 import com.scribelocal.app.data.models.ModelSpec
 import com.scribelocal.app.data.settings.AppSettings
 import java.io.File
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 
 data class TranscriptionOutput(
-    val segments: List<TranscriptSegmentEntity>,
-    val speakerCount: Int,
-    val modelName: String,
-    val languageUsed: String
+    val run: TranscriptRunEntity,
+    val segments: List<TranscriptSegmentEntity>
 )
 
 private data class RawSpeechChunk(
@@ -40,13 +40,14 @@ private data class RawSpeechChunk(
     val samples: FloatArray
 )
 
-private data class DiarizationTurn(
+internal data class DiarizationTurn(
     val startMs: Long,
     val endMs: Long,
-    val speaker: Int
+    val speaker: Int,
+    val confidence: Float = 0f
 )
 
-private data class RawTranscriptPiece(
+internal data class RawTranscriptPiece(
     val startMs: Long,
     val endMs: Long,
     val text: String
@@ -66,6 +67,10 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
             throw IllegalStateException("Audio file is missing or empty.")
         }
 
+        val totalStartMs = System.currentTimeMillis()
+        val runId = UUID.randomUUID().toString()
+        val audioDurationMs = (WavFileHelper.getTotalSamples(audioFile) * 1000L) / WavFileHelper.SAMPLE_RATE
+
         val modelId = overrideModelId ?: settings.activeAsrModelId
         val modelSpec = ModelCatalog.findById(modelId)
             ?: throw IllegalStateException("Unknown ASR model: $modelId")
@@ -80,19 +85,36 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         }
 
         onProgress(5, "Detecting speech segments…")
+        val vadStart = System.currentTimeMillis()
         val speechChunks = extractSpeechChunks(audioFile, settings.numThreads)
+        val vadMs = System.currentTimeMillis() - vadStart
+
         if (speechChunks.isEmpty()) {
-            return TranscriptionOutput(
-                segments = emptyList(),
-                speakerCount = 0,
+            val totalMs = System.currentTimeMillis() - totalStartMs
+            val emptyRun = TranscriptRunEntity(
+                runId = runId,
+                meetingId = meetingId,
+                createdAtMs = System.currentTimeMillis(),
+                modelId = modelSpec.id,
                 modelName = modelSpec.name,
-                languageUsed = effectiveLanguage
+                languageRequested = effectiveLanguage,
+                isLivePass = false,
+                vadMs = vadMs,
+                totalProcessingMs = totalMs,
+                audioDurationMs = audioDurationMs,
+                silencePercent = 100f
             )
+            return TranscriptionOutput(run = emptyRun, segments = emptyList())
         }
 
         onProgress(15, "Loading ${modelSpec.name}…")
+        val loadStart = System.currentTimeMillis()
         val recognizer = buildOfflineRecognizer(modelSpec, effectiveLanguage, settings.numThreads)
+        val modelLoadMs = System.currentTimeMillis() - loadStart
+
         val rawPieces = mutableListOf<RawTranscriptPiece>()
+        val detectedLangs = mutableListOf<String>()
+        val decodeStart = System.currentTimeMillis()
 
         try {
             val total = speechChunks.size
@@ -106,6 +128,9 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
                     recognizer.decode(stream)
                     val result = recognizer.getResult(stream)
                     val text = result.text.trim()
+                    if (result.lang.isNotBlank()) {
+                        detectedLangs.add(result.lang)
+                    }
                     if (text.isNotEmpty()) {
                         rawPieces.add(RawTranscriptPiece(chunk.startMs, chunk.endMs, text))
                     }
@@ -116,26 +141,59 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         } finally {
             recognizer.release()
         }
+        val asrDecodeMs = System.currentTimeMillis() - decodeStart
 
+        var diarizationMs = 0L
         val diarizationTurns = if (settings.enableDiarization && modelManager.isDiarizationReady()) {
             onProgress(72, "Separating speakers (diarization)…")
-            runSpeakerDiarization(audioFile, settings) { pct, stage ->
+            val diarStart = System.currentTimeMillis()
+            val turns = runSpeakerDiarization(audioFile, settings) { pct, stage ->
                 kotlinx.coroutines.runBlocking { onProgress(pct, stage) }
             }
+            diarizationMs = System.currentTimeMillis() - diarStart
+            turns
         } else {
             emptyList()
         }
 
-        onProgress(95, "Aligning speakers & saving transcript…")
-        val aligned = alignAndMerge(meetingId, rawPieces, diarizationTurns)
-        val uniqueSpeakers = aligned.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
+        onProgress(95, "Aligning speakers & computing stats…")
+        val aligned = alignAndMerge(meetingId, runId, rawPieces, diarizationTurns)
+        val totalProcessingMs = System.currentTimeMillis() - totalStartMs
 
-        return TranscriptionOutput(
+        val stats = TranscriptStatsAnalyzer.analyze(
             segments = aligned,
-            speakerCount = uniqueSpeakers,
-            modelName = modelSpec.name,
-            languageUsed = effectiveLanguage
+            audioDurationMs = audioDurationMs,
+            detectedLangTags = detectedLangs,
+            diarizationConfidences = diarizationTurns.map { it.confidence },
+            fallbackLanguage = effectiveLanguage
         )
+
+        val runEntity = TranscriptRunEntity(
+            runId = runId,
+            meetingId = meetingId,
+            createdAtMs = System.currentTimeMillis(),
+            modelId = modelSpec.id,
+            modelName = modelSpec.name,
+            languageRequested = effectiveLanguage,
+            isLivePass = false,
+            vadMs = vadMs,
+            modelLoadMs = modelLoadMs,
+            asrDecodeMs = asrDecodeMs,
+            diarizationMs = diarizationMs,
+            totalProcessingMs = totalProcessingMs,
+            audioDurationMs = audioDurationMs,
+            speechDurationMs = stats.speechDurationMs,
+            silencePercent = stats.silencePercent,
+            speakerCount = stats.speakerCount,
+            wordCount = stats.wordCount,
+            charCount = stats.charCount,
+            segmentCount = stats.segmentCount,
+            languagesBreakdown = stats.languagesBreakdown,
+            estimatedConfidencePercent = stats.estimatedConfidencePercent,
+            speakerTalkTimeSummary = stats.speakerTalkTimeSummary
+        )
+
+        return TranscriptionOutput(run = runEntity, segments = aligned)
     }
 
     private fun extractSpeechChunks(audioFile: File, numThreads: Int): List<RawSpeechChunk> {
@@ -146,7 +204,6 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
             }.getOrDefault(emptyList())
             if (vadChunks.isNotEmpty()) return vadChunks
         }
-        // Fallback: fixed 20-second slices when Silero VAD isn't downloaded or misses quiet room audio
         return extractFixedWindowChunks(audioFile)
     }
 
@@ -302,6 +359,7 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
             clustering = FastClusteringConfig().apply {
                 numClusters = if (settings.expectedSpeakers > 0) settings.expectedSpeakers else -1
                 threshold = 0.55f
+                computeConfidence = true
             }
             minDurationOn = 0.2f
             minDurationOff = 0.5f
@@ -311,7 +369,6 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         val turns = mutableListOf<DiarizationTurn>()
         try {
             val totalSamples = WavFileHelper.getTotalSamples(audioFile)
-            // Process in windows of up to 35 minutes (~134 MB float array) so 2-3 hour meetings stay RAM-safe
             val maxWindowSamples = 35L * 60L * WavFileHelper.SAMPLE_RATE
             var offset = 0L
             while (offset < totalSamples) {
@@ -337,7 +394,8 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
                         DiarizationTurn(
                             startMs = offsetMs + (seg.start * 1000f).toLong(),
                             endMs = offsetMs + (seg.end * 1000f).toLong(),
-                            speaker = seg.speaker
+                            speaker = seg.speaker,
+                            confidence = seg.confidence
                         )
                     )
                 }
@@ -349,59 +407,61 @@ class LocalTranscriptionEngine(private val modelManager: ModelManager) {
         return turns
     }
 
-    private fun alignAndMerge(
-        meetingId: String,
-        pieces: List<RawTranscriptPiece>,
-        turns: List<DiarizationTurn>
-    ): List<TranscriptSegmentEntity> {
-        val rawEntities = pieces.map { piece ->
-            val speaker = findBestSpeaker(piece.startMs, piece.endMs, turns)
-            TranscriptSegmentEntity(
-                meetingId = meetingId,
-                speakerIndex = speaker,
-                startMs = piece.startMs,
-                endMs = piece.endMs,
-                text = piece.text
-            )
-        }
-
-        // Merge consecutive segments spoken by the same speaker when gap < 1.8s for readability
-        val merged = mutableListOf<TranscriptSegmentEntity>()
-        for (seg in rawEntities) {
-            val prev = merged.lastOrNull()
-            if (prev != null && prev.speakerIndex == seg.speakerIndex && (seg.startMs - prev.endMs) <= 1800L) {
-                merged[merged.lastIndex] = prev.copy(
-                    endMs = seg.endMs,
-                    text = "${prev.text} ${seg.text}".trim()
+    companion object {
+        internal fun alignAndMerge(
+            meetingId: String,
+            runId: String,
+            pieces: List<RawTranscriptPiece>,
+            turns: List<DiarizationTurn>
+        ): List<TranscriptSegmentEntity> {
+            val rawEntities = pieces.map { piece ->
+                val speaker = findBestSpeaker(piece.startMs, piece.endMs, turns)
+                TranscriptSegmentEntity(
+                    meetingId = meetingId,
+                    runId = runId,
+                    speakerIndex = speaker,
+                    startMs = piece.startMs,
+                    endMs = piece.endMs,
+                    text = piece.text
                 )
-            } else {
-                merged.add(seg)
             }
-        }
-        return merged
-    }
 
-    private fun findBestSpeaker(startMs: Long, endMs: Long, turns: List<DiarizationTurn>): Int {
-        if (turns.isEmpty()) return -1
-        val overlapBySpeaker = mutableMapOf<Int, Long>()
-        for (turn in turns) {
-            val overlapStart = max(startMs, turn.startMs)
-            val overlapEnd = min(endMs, turn.endMs)
-            if (overlapEnd > overlapStart) {
-                overlapBySpeaker[turn.speaker] = (overlapBySpeaker[turn.speaker] ?: 0L) + (overlapEnd - overlapStart)
+            val merged = mutableListOf<TranscriptSegmentEntity>()
+            for (seg in rawEntities) {
+                val prev = merged.lastOrNull()
+                if (prev != null && prev.speakerIndex == seg.speakerIndex && (seg.startMs - prev.endMs) <= 1800L) {
+                    merged[merged.lastIndex] = prev.copy(
+                        endMs = seg.endMs,
+                        text = "${prev.text} ${seg.text}".trim()
+                    )
+                } else {
+                    merged.add(seg)
+                }
             }
+            return merged
         }
-        if (overlapBySpeaker.isNotEmpty()) {
-            return overlapBySpeaker.maxByOrNull { it.value }!!.key
-        }
-        // Fallback to nearest turn if slight boundary mismatch
-        val mid = (startMs + endMs) / 2L
-        return turns.minByOrNull { turn ->
-            when {
-                mid < turn.startMs -> turn.startMs - mid
-                mid > turn.endMs -> mid - turn.endMs
-                else -> 0L
+
+        internal fun findBestSpeaker(startMs: Long, endMs: Long, turns: List<DiarizationTurn>): Int {
+            if (turns.isEmpty()) return -1
+            val overlapBySpeaker = mutableMapOf<Int, Long>()
+            for (turn in turns) {
+                val overlapStart = max(startMs, turn.startMs)
+                val overlapEnd = min(endMs, turn.endMs)
+                if (overlapEnd > overlapStart) {
+                    overlapBySpeaker[turn.speaker] = (overlapBySpeaker[turn.speaker] ?: 0L) + (overlapEnd - overlapStart)
+                }
             }
-        }?.speaker ?: -1
+            if (overlapBySpeaker.isNotEmpty()) {
+                return overlapBySpeaker.maxByOrNull { it.value }!!.key
+            }
+            val mid = (startMs + endMs) / 2L
+            return turns.minByOrNull { turn ->
+                when {
+                    mid < turn.startMs -> turn.startMs - mid
+                    mid > turn.endMs -> mid - turn.endMs
+                    else -> 0L
+                }
+            }?.speaker ?: -1
+        }
     }
 }

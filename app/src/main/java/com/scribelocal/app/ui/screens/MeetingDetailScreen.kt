@@ -4,6 +4,7 @@ import android.content.Intent
 import android.media.MediaPlayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,20 +19,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -57,7 +66,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.scribelocal.app.ScribeLocalApp
 import com.scribelocal.app.data.db.MeetingStatus
 import com.scribelocal.app.data.db.SpeakerLabelEntity
+import com.scribelocal.app.data.db.TranscriptRunEntity
 import com.scribelocal.app.data.db.TranscriptSegmentEntity
 import com.scribelocal.app.data.models.ModelCatalog
 import com.scribelocal.app.data.models.ModelInstallState
@@ -74,6 +83,8 @@ import com.scribelocal.app.ui.theme.speakerColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,10 +97,35 @@ fun MeetingDetailScreen(
     val scope = rememberCoroutineScope()
 
     val meeting by app.database.meetingDao().observeMeeting(meetingId).collectAsState(initial = null)
-    val segments by app.database.meetingDao().observeSegments(meetingId).collectAsState(initial = emptyList())
+    val runs by app.database.meetingDao().observeRuns(meetingId).collectAsState(initial = emptyList())
+    val allSegments by app.database.meetingDao().observeAllSegments(meetingId).collectAsState(initial = emptyList())
     val speakerLabels by app.database.meetingDao().observeSpeakerLabels(meetingId).collectAsState(initial = emptyList())
     val modelStates by app.modelManager.states.collectAsState()
     val settings by app.settingsRepository.settingsFlow.collectAsState(initial = null)
+
+    val advancedEnabled = settings?.enableAdvancedStats == true
+
+    // Track which run is currently being inspected (defaults to meeting.activeRunId or latest run)
+    var selectedRunId by remember { mutableStateOf<String?>(null) }
+    val effectiveRunId = remember(selectedRunId, meeting?.activeRunId, runs) {
+        when {
+            selectedRunId != null && runs.any { it.runId == selectedRunId } -> selectedRunId
+            meeting?.activeRunId != null && runs.any { it.runId == meeting?.activeRunId } -> meeting?.activeRunId
+            runs.isNotEmpty() -> runs.first().runId
+            else -> null
+        }
+    }
+    val currentRun = remember(effectiveRunId, runs) {
+        runs.find { it.runId == effectiveRunId }
+    }
+    val segments = remember(allSegments, effectiveRunId) {
+        if (effectiveRunId == null) {
+            allSegments
+        } else {
+            val filtered = allSegments.filter { it.runId == effectiveRunId }
+            filtered.ifEmpty { allSegments.filter { it.runId == "legacy" } }
+        }
+    }
 
     val speakerNameMap = remember(speakerLabels) {
         speakerLabels.associate { it.speakerIndex to it.displayName }
@@ -138,15 +174,18 @@ fun MeetingDetailScreen(
         }
     }
 
-    // Dialog states
     var showRenameTitle by remember { mutableStateOf(false) }
     var editingSpeakerIndex by remember { mutableStateOf<Int?>(null) }
     var showRetranscribeDialog by remember { mutableStateOf(false) }
+    var showStatsExpanded by remember { mutableStateOf(true) }
 
     fun shareTranscript() {
         val m = meeting ?: return
         val md = buildString {
             appendLine("# ${m.title}")
+            currentRun?.let { run ->
+                appendLine("_Model: ${run.modelName} • Language: ${run.languageRequested}_")
+            }
             appendLine()
             for (seg in segments) {
                 val ts = RecordingService.formatDuration(seg.startMs)
@@ -183,7 +222,7 @@ fun MeetingDetailScreen(
                         Icon(Icons.Default.Edit, contentDescription = "Rename meeting")
                     }
                     IconButton(onClick = { showRetranscribeDialog = true }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Re-transcribe")
+                        Icon(Icons.Default.Refresh, contentDescription = "Re-transcribe / Run model")
                     }
                     if (segments.isNotEmpty()) {
                         IconButton(onClick = { shareTranscript() }) {
@@ -267,6 +306,37 @@ fun MeetingDetailScreen(
                 }
             }
 
+            // Feature-flagged Multi-Model Run Switcher
+            if (advancedEnabled && runs.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    runs.forEach { run ->
+                        val isPreferred = run.runId == meeting?.activeRunId
+                        FilterChip(
+                            selected = run.runId == effectiveRunId,
+                            onClick = { selectedRunId = run.runId },
+                            label = {
+                                Text(
+                                    text = if (isPreferred) "★ ${run.modelName}" else run.modelName,
+                                    maxLines = 1
+                                )
+                            }
+                        )
+                    }
+                    AssistChip(
+                        onClick = { showRetranscribeDialog = true },
+                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Run Model") }
+                    )
+                }
+            }
+
             if (segments.isEmpty() && meeting?.status != MeetingStatus.TRANSCRIBING) {
                 Box(
                     modifier = Modifier
@@ -295,6 +365,30 @@ fun MeetingDetailScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (advancedEnabled && currentRun != null) {
+                        item(key = "stats_${currentRun.runId}") {
+                            RunStatsCard(
+                                run = currentRun,
+                                isPreferred = currentRun.runId == meeting?.activeRunId,
+                                canDelete = runs.size > 1,
+                                expanded = showStatsExpanded,
+                                onToggleExpand = { showStatsExpanded = !showStatsExpanded },
+                                displaySpeaker = ::displaySpeaker,
+                                onSetPreferred = {
+                                    scope.launch(Dispatchers.IO) {
+                                        app.database.meetingDao().setActiveRun(meetingId, currentRun.runId)
+                                    }
+                                },
+                                onDeleteRun = {
+                                    scope.launch(Dispatchers.IO) {
+                                        app.database.meetingDao().deleteRunAndFallback(meetingId, currentRun.runId)
+                                        selectedRunId = null
+                                    }
+                                }
+                            )
+                        }
+                    }
+
                     item(key = "hint") {
                         Text(
                             "Tap a speaker name to rename them. Tap a message to jump audio to that timestamp.",
@@ -400,7 +494,7 @@ fun MeetingDetailScreen(
 
         AlertDialog(
             onDismissRequest = { showRetranscribeDialog = false },
-            title = { Text("Transcribe Meeting") },
+            title = { Text(if (advancedEnabled) "Run Model & Save New Transcript" else "Transcribe Meeting") },
             text = {
                 if (installedAsr.isEmpty()) {
                     Text("No ASR models are downloaded yet. Open the Models tab to download Parakeet or Whisper first.")
@@ -462,6 +556,151 @@ fun MeetingDetailScreen(
             }
         )
     }
+}
+
+@Composable
+private fun RunStatsCard(
+    run: TranscriptRunEntity,
+    isPreferred: Boolean,
+    canDelete: Boolean,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    displaySpeaker: (Int) -> String,
+    onSetPreferred: () -> Unit,
+    onDeleteRun: () -> Unit
+) {
+    val speedLabel = if (run.totalProcessingMs > 0L && run.audioDurationMs > 0L) {
+        val factor = run.audioDurationMs.toDouble() / run.totalProcessingMs.toDouble()
+        String.format(Locale.US, "%.1fx realtime", factor)
+    } else if (run.isLivePass) {
+        "Live pass"
+    } else {
+        "—"
+    }
+
+    val wpm = if (run.speechDurationMs > 0L) {
+        ((run.wordCount.toDouble() / (run.speechDurationMs / 60000.0))).roundToInt()
+    } else 0
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        Icons.Default.Analytics,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Run Stats • ${run.modelName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    if (expanded) "Hide" else "Show",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (expanded) {
+                Spacer(Modifier.height(10.dp))
+                StatRow("Estimated Quality", "${run.estimatedConfidencePercent}%  •  $speedLabel")
+                StatRow(
+                    "Transcript Size",
+                    "${run.wordCount} words  •  ${run.charCount} chars  •  ${run.segmentCount} turns ($wpm WPM)"
+                )
+                StatRow(
+                    "Audio vs Empty Space",
+                    "Speech ${RecordingService.formatDuration(run.speechDurationMs)} / ${RecordingService.formatDuration(run.audioDurationMs)}  •  ${run.silencePercent.roundToInt()}% silence"
+                )
+                StatRow("Speakers Detected", if (run.speakerCount > 0) "${run.speakerCount} speakers" else "Not diarized")
+
+                if (run.speakerTalkTimeSummary.isNotBlank()) {
+                    val parts = run.speakerTalkTimeSummary.split(",").mapNotNull { entry ->
+                        val kv = entry.split(":")
+                        if (kv.size == 2) {
+                            val idx = kv[0].toIntOrNull() ?: return@mapNotNull null
+                            val ms = kv[1].toLongOrNull() ?: return@mapNotNull null
+                            val pct = if (run.speechDurationMs > 0L) ((ms * 100f) / run.speechDurationMs).roundToInt() else 0
+                            "${displaySpeaker(idx)} ${pct}%"
+                        } else null
+                    }
+                    if (parts.isNotEmpty()) {
+                        StatRow("Speaker Share", parts.joinToString(" • "))
+                    }
+                }
+
+                if (run.languagesBreakdown.isNotBlank()) {
+                    StatRow("Languages / Scripts", run.languagesBreakdown)
+                }
+
+                if (!run.isLivePass && run.totalProcessingMs > 0L) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    StatRow(
+                        "Stage Timings",
+                        "Total ${formatMs(run.totalProcessingMs)}  (VAD ${formatMs(run.vadMs)} • Load ${formatMs(run.modelLoadMs)} • ASR ${formatMs(run.asrDecodeMs)} • Diarize ${formatMs(run.diarizationMs)})"
+                    )
+                }
+
+                if (!isPreferred || canDelete) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!isPreferred) {
+                            TextButton(onClick = onSetPreferred) {
+                                Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Set Preferred")
+                            }
+                        }
+                        if (canDelete) {
+                            TextButton(onClick = onDeleteRun) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Delete Run")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatRow(label: String, value: String) {
+    Column(modifier = Modifier.padding(vertical = 2.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+private fun formatMs(ms: Long): String {
+    if (ms <= 0L) return "0s"
+    return if (ms < 1000L) "${ms}ms" else String.format(Locale.US, "%.1fs", ms / 1000.0)
 }
 
 @Composable

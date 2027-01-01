@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.scribelocal.app.ScribeLocalApp
+import com.scribelocal.app.audio.AudioImportHelper
 import com.scribelocal.app.audio.RecordingPhase
 import com.scribelocal.app.audio.RecordingStateHolder
 import com.scribelocal.app.audio.RecordingUiState
@@ -82,10 +84,12 @@ import com.scribelocal.app.service.RecordingService
 import com.scribelocal.app.service.TranscriptionService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,6 +108,7 @@ fun MeetingsScreen(
 
     var searchQuery by remember { mutableStateOf("") }
     var expandLiveTranscript by remember { mutableStateOf(false) }
+    var importStatus by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(recordingState.phase) {
         if (recordingState.phase == RecordingPhase.IDLE) {
@@ -114,6 +119,45 @@ fun MeetingsScreen(
     val activeModelInstalled = settings?.let {
         modelStates[it.activeAsrModelId] is ModelInstallState.Installed
     } ?: false
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            importStatus = "Importing & converting audio to 16 kHz WAV…"
+            try {
+                val meetingId = UUID.randomUUID().toString()
+                val recordingsDir = File(context.filesDir, "recordings").apply { mkdirs() }
+                val destWav = File(recordingsDir, "$meetingId.wav")
+
+                val imported = withContext(Dispatchers.IO) {
+                    AudioImportHelper.importTo16kMonoWav(context, uri, destWav)
+                }
+
+                withContext(Dispatchers.IO) {
+                    app.database.meetingDao().upsertMeeting(
+                        MeetingEntity(
+                            id = meetingId,
+                            title = imported.title,
+                            createdAtMs = System.currentTimeMillis(),
+                            durationMs = imported.durationMs,
+                            audioPath = imported.wavFile.absolutePath,
+                            status = MeetingStatus.RECORDED
+                        )
+                    )
+                }
+
+                importStatus = null
+                if (activeModelInstalled) {
+                    TranscriptionService.start(context, meetingId)
+                }
+                onOpenMeeting(meetingId)
+            } catch (e: Exception) {
+                importStatus = "Import failed: ${e.message ?: "unsupported audio"}"
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -162,6 +206,14 @@ fun MeetingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { importLauncher.launch(arrayOf("audio/*")) },
+                        enabled = importStatus == null || importStatus?.startsWith("Import failed") == true
+                    ) {
+                        Icon(Icons.Default.AudioFile, contentDescription = "Import audio file")
+                    }
                 }
             )
         },
@@ -202,6 +254,24 @@ fun MeetingsScreen(
                 contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (importStatus != null) {
+                    item(key = "import_banner") {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text(importStatus!!, style = MaterialTheme.typography.bodySmall)
+                                if (!importStatus!!.startsWith("Import failed")) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (recordingState.phase != RecordingPhase.IDLE) {
                     item(key = "active_recording") {
                         ActiveRecordingCard(

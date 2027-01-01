@@ -552,25 +552,48 @@ class RecordingService : Service() {
                     )
                 }
 
-                // Persist live transcript immediately so the user sees it right away
+                // Persist live transcript immediately as its own run so the user sees it right away
                 if (capturedLines.isNotEmpty()) {
+                    val liveRunId = UUID.randomUUID().toString()
                     val liveEntities = capturedLines.map { line ->
                         TranscriptSegmentEntity(
                             meetingId = meetingId,
+                            runId = liveRunId,
                             speakerIndex = line.speakerIndex,
                             startMs = line.startMs,
                             endMs = line.endMs,
                             text = line.text
                         )
                     }
-                    val uniqueSpeakers = liveEntities.map { it.speakerIndex }.filter { it >= 0 }.distinct().size
-                    val snippet = liveEntities.take(2).joinToString(" ") { it.text }.take(180)
-                    app.database.meetingDao().replaceTranscript(
-                        meetingId = meetingId,
+                    val stats = com.scribelocal.app.asr.TranscriptStatsAnalyzer.analyze(
                         segments = liveEntities,
-                        modelUsed = activeSpec?.name ?: settings.activeAsrModelId,
-                        languageUsed = settings.transcriptionLanguage,
-                        speakerCount = uniqueSpeakers,
+                        audioDurationMs = durationMs,
+                        fallbackLanguage = settings.transcriptionLanguage
+                    )
+                    val liveRun = com.scribelocal.app.data.db.TranscriptRunEntity(
+                        runId = liveRunId,
+                        meetingId = meetingId,
+                        createdAtMs = System.currentTimeMillis(),
+                        modelId = activeSpec?.id ?: settings.activeAsrModelId,
+                        modelName = "${activeSpec?.name ?: settings.activeAsrModelId} (Live)",
+                        languageRequested = settings.transcriptionLanguage,
+                        isLivePass = true,
+                        audioDurationMs = durationMs,
+                        speechDurationMs = stats.speechDurationMs,
+                        silencePercent = stats.silencePercent,
+                        speakerCount = stats.speakerCount,
+                        wordCount = stats.wordCount,
+                        charCount = stats.charCount,
+                        segmentCount = stats.segmentCount,
+                        languagesBreakdown = stats.languagesBreakdown,
+                        estimatedConfidencePercent = stats.estimatedConfidencePercent,
+                        speakerTalkTimeSummary = stats.speakerTalkTimeSummary
+                    )
+                    val snippet = liveEntities.take(2).joinToString(" ") { it.text }.take(180)
+                    app.database.meetingDao().saveNewTranscriptRun(
+                        meetingId = meetingId,
+                        run = liveRun,
+                        segments = liveEntities,
                         snippet = snippet
                     )
                 }

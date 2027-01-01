@@ -119,12 +119,10 @@ class TranscriptionService : Service() {
                             .joinToString(" ") { it.text }
                             .take(180)
 
-                        dao.replaceTranscript(
+                        dao.saveNewTranscriptRun(
                             meetingId = req.meetingId,
+                            run = output.run,
                             segments = output.segments,
-                            modelUsed = output.modelName,
-                            languageUsed = output.languageUsed,
-                            speakerCount = output.speakerCount,
                             snippet = snippet
                         )
                     } catch (e: Exception) {
